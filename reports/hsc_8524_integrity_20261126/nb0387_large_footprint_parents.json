@@ -1,0 +1,26 @@
+{
+  "file_bytes": 16534414080,
+  "large_heavy_rows": 1146,
+  "matched_source_rows": 1146,
+  "parent_counts": [
+    [
+      37490082332020553,
+      1146
+    ]
+  ],
+  "large_pixel_total": 1357332714,
+  "large_payload_bytes": 16287992568,
+  "parent_details": {
+    "id": 37490082332020553,
+    "large_children": 1146,
+    "coord_ra": 0.6097851358167042,
+    "coord_dec": -0.07731341104968523,
+    "deblend_nChild": 3506,
+    "deblend_psfCenter_x": null,
+    "deblend_psfCenter_y": null,
+    "deblend_psf_instFlux": null,
+    "base_FootprintArea_value": 1184409
+  },
+  "band_size_bytes": 43918634880,
+  "band_size_without_outlier_bytes": 27384220800
+}

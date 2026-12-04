@@ -17,6 +17,8 @@ from __future__ import annotations
 import argparse
 import getpass
 import html.parser
+import http.client
+import json
 import netrc
 import os
 import re
@@ -40,6 +42,12 @@ DEFAULT_BASE_URL = (
 )
 DEFAULT_FILE_TYPES = ("calexp", "meas", "det")
 DEFAULT_BANDS = ("G", "R", "I", "Z", "Y")
+NETWORK_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError)
+RETRYABLE_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
+
+
+class DiscardPartialDownload(OSError):
+    """A partial file cannot safely be reused."""
 
 
 class LinkParser(html.parser.HTMLParser):
@@ -133,9 +141,20 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Read credentials from ~/.netrc when username/password are not provided.",
     )
-    parser.add_argument("--workers", type=int, default=3, help="Parallel downloads. Default: 3.")
+    parser.add_argument("--workers", type=int, default=3, help="Parallel downloads and default scan concurrency. Default: 3.")
+    parser.add_argument(
+        "--scan-workers",
+        type=int,
+        default=None,
+        help="Parallel directory scans. Defaults to --workers.",
+    )
     parser.add_argument("--timeout", type=float, default=60.0, help="HTTP timeout in seconds.")
     parser.add_argument("--retries", type=int, default=3, help="Retries per file. Default: 3.")
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Disable validated HTTP Range resume for Python downloads; restart partial files instead.",
+    )
     parser.add_argument(
         "--proxy",
         default=None,
@@ -158,13 +177,19 @@ def parse_args() -> argparse.Namespace:
         "--scan-retries",
         type=int,
         default=3,
-        help="Retries per remote directory listing. Default: 3.",
+        help="Attempts per remote directory per scan round. Default: 3.",
     )
     parser.add_argument(
         "--scan-delay",
         type=float,
         default=2.0,
         help="Initial delay between directory-listing retries, in seconds. Default: 2.",
+    )
+    parser.add_argument(
+        "--scan-recovery-rounds",
+        type=int,
+        default=1,
+        help="Extra serial scan rounds for transient failures after parallel scanning. Default: 1; 0 disables recovery.",
     )
     parser.add_argument(
         "--overwrite",
@@ -404,17 +429,28 @@ def discover_fits_with_retries(
     retries: int,
     delay: float,
     fetcher: Callable[[str, float], bytes] | None = None,
+    opener_factory: Callable[[], urllib.request.OpenerDirector] | None = None,
 ) -> list[str]:
     last_error: Exception | None = None
-    for attempt in range(1, max(1, retries) + 1):
+    attempts = max(1, retries)
+    for attempt in range(1, attempts + 1):
         try:
-            return discover_fits(opener, directory_url, file_types, timeout=timeout, fetcher=fetcher)
-        except urllib.error.HTTPError:
-            raise
-        except urllib.error.URLError as exc:
+            request_opener = opener_factory() if opener_factory is not None else opener
+            return discover_fits(request_opener, directory_url, file_types, timeout=timeout, fetcher=fetcher)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in RETRYABLE_HTTP_STATUSES:
+                raise
             last_error = exc
-            if attempt < retries:
-                time.sleep(max(0.0, delay) * attempt)
+        except NETWORK_ERRORS as exc:
+            last_error = exc
+        if attempt < attempts:
+            wait = min(max(0.0, delay) * (2 ** min(attempt - 1, 10)), 30.0)
+            print(
+                f"WARN scan {directory_url}: {type(last_error).__name__}: {last_error}; "
+                f"retry {attempt + 1}/{attempts} in {wait:g}s",
+                file=sys.stderr,
+            )
+            time.sleep(wait)
     if last_error:
         raise last_error
     return []
@@ -437,7 +473,7 @@ def content_length(
         if exc.code in {403, 405, 501}:
             return None
         raise
-    except urllib.error.URLError:
+    except NETWORK_ERRORS:
         return None
     if not value:
         return None
@@ -600,22 +636,38 @@ class ProgressReporter:
         self.failed_files = 0
         self.bytes_done = 0
         self.bytes_total = 0
+        self.bytes_transferred = 0
+        self.task_sizes: dict[str, int] = {}
+        self.task_saved: dict[str, int] = {}
         self.active: dict[str, str] = {}
         self.started_at = time.monotonic()
         self.last_render = 0.0
 
-    def add_total(self, size: int | None) -> None:
+    def add_total(self, task: DownloadTask, size: int | None) -> None:
         if not self.enabled or not size:
             return
         with self.lock:
-            self.bytes_total += size
+            key = self._task_key(task)
+            self.bytes_total += size - self.task_sizes.get(key, 0)
+            self.task_sizes[key] = size
+
+    def set_saved(self, task: DownloadTask, size: int) -> None:
+        if not self.enabled:
+            return
+        with self.lock:
+            key = self._task_key(task)
+            self.bytes_done += size - self.task_saved.get(key, 0)
+            self.task_saved[key] = size
 
     def update(self, task: DownloadTask, bytes_count: int) -> None:
         if not self.enabled:
             return
         with self.lock:
+            key = self._task_key(task)
+            self.bytes_transferred += bytes_count
             self.bytes_done += bytes_count
-            self.active[self._task_key(task)] = task.dest.name
+            self.task_saved[key] = self.task_saved.get(key, 0) + bytes_count
+            self.active[key] = task.dest.name
             self._render_locked()
 
     def finish_file(self, task: DownloadTask, failed: bool = False, force: bool = False) -> None:
@@ -643,16 +695,10 @@ class ProgressReporter:
         self.last_render = now
 
         elapsed = max(now - self.started_at, 1e-6)
-        speed = self.bytes_done / elapsed
-        if self.bytes_total:
-            fraction = min(self.bytes_done / self.bytes_total, 1.0)
-            percent = f"{fraction * 100:5.1f}%"
-            bar = self._bar(fraction)
-            byte_text = f"{format_bytes(self.bytes_done)}/{format_bytes(self.bytes_total)}"
-        else:
-            percent = "  n/a"
-            bar = self._bar(None)
-            byte_text = format_bytes(self.bytes_done)
+        speed = self.bytes_transferred / elapsed
+        fraction = min(self.completed_files / max(1, self.total_files), 1.0)
+        percent = f"{fraction * 100:5.1f}%"
+        bar = self._bar(fraction)
 
         active = next(iter(self.active.values()), "")
         if len(active) > 34:
@@ -660,8 +706,8 @@ class ProgressReporter:
         line = (
             f"\r{bar} {percent} "
             f"files {self.completed_files}/{self.total_files}"
-            f" fail {self.failed_files} "
-            f"{byte_text} {format_bytes(speed)}/s {active:<34}"
+            f" ok {self.completed_files - self.failed_files} fail {self.failed_files} "
+            f"saved {format_bytes(self.bytes_done)} net {format_bytes(speed)}/s {active:<34}"
         )
         sys.stderr.write(line[:160])
         sys.stderr.flush()
@@ -717,6 +763,133 @@ def download_with_wget(
             raise IOError(f"incomplete wget download: wrote {actual_size} byte(s), expected {expected_size}")
 
 
+def partial_metadata_path(part_path: Path) -> Path:
+    return part_path.with_suffix(part_path.suffix + ".json")
+
+
+def discard_partial(part_path: Path) -> None:
+    for path in (part_path, partial_metadata_path(part_path)):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def range_validator(metadata: dict) -> str | None:
+    etag = metadata.get("etag")
+    if isinstance(etag, str) and etag.startswith('"') and etag.endswith('"'):
+        return etag
+    modified = metadata.get("last_modified")
+    return modified if isinstance(modified, str) and modified else None
+
+
+def download_with_python(
+    opener: urllib.request.OpenerDirector,
+    task: DownloadTask,
+    part_path: Path,
+    *,
+    timeout: float,
+    expected_size: int | None,
+    resume: bool,
+    progress: ProgressReporter | None,
+) -> None:
+    metadata_path = partial_metadata_path(part_path)
+    metadata: dict = {}
+    offset = 0
+    if resume and part_path.exists():
+        try:
+            value = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if isinstance(value, dict):
+                metadata = value
+        except (OSError, ValueError):
+            pass
+        if metadata.get("url") == task.url and range_validator(metadata):
+            offset = part_path.stat().st_size
+            if expected_size is not None and metadata.get("size") not in (None, expected_size):
+                offset = 0
+
+    headers = {"Accept-Encoding": "identity"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+        headers["If-Range"] = range_validator(metadata)
+    request = urllib.request.Request(task.url, headers=headers)
+    try:
+        result = opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if offset and exc.code == 416:
+            raise DiscardPartialDownload("server rejected saved byte range; restart required") from exc
+        raise
+
+    with result as response:
+        status = getattr(response, "status", 200)
+        total_size = expected_size
+        range_size = None
+        if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+            raise DiscardPartialDownload("unexpected HTTP content encoding for byte-range download")
+        if status == 206:
+            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+            if not offset or not match:
+                raise DiscardPartialDownload("missing or unexpected Content-Range")
+            start, end, remote_size = map(int, match.groups())
+            if start != offset or end < start or remote_size <= end:
+                raise DiscardPartialDownload("Content-Range does not match saved file offset")
+            if total_size is not None and remote_size != total_size:
+                raise DiscardPartialDownload("remote file size changed during resume")
+            if metadata.get("size") is not None and remote_size != metadata["size"]:
+                raise DiscardPartialDownload("saved metadata size does not match resumed file")
+            total_size = remote_size
+            range_size = end - start + 1
+            declared_length = response.headers.get("Content-Length", "")
+            if declared_length.isdigit() and int(declared_length) != range_size:
+                raise DiscardPartialDownload("Content-Length does not match Content-Range")
+            for key, header in (("etag", "ETag"), ("last_modified", "Last-Modified")):
+                actual = response.headers.get(header)
+                if metadata.get(key) and actual and actual != metadata[key]:
+                    raise DiscardPartialDownload("remote file validator changed during resume")
+        elif status == 200:
+            # Range ignored or If-Range failed: replace the partial, never append.
+            offset = 0
+            length = response.headers.get("Content-Length", "")
+            if total_size is None and length.isdigit():
+                total_size = int(length)
+        else:
+            raise DiscardPartialDownload(f"unexpected download HTTP status {status}")
+
+        if progress:
+            progress.add_total(task, total_size)
+            progress.set_saved(task, offset)
+        with part_path.open("ab" if offset else "wb") as output:
+            new_metadata = {
+                "url": task.url,
+                "size": total_size,
+                "etag": response.headers.get("ETag") or (metadata.get("etag") if offset else None),
+                "last_modified": response.headers.get("Last-Modified") or (metadata.get("last_modified") if offset else None),
+            }
+            metadata_path.write_text(json.dumps(new_metadata), encoding="utf-8")
+            while True:
+                try:
+                    chunk = response.read(1024 * 1024)
+                except http.client.IncompleteRead as exc:
+                    if exc.partial:
+                        output.write(exc.partial)
+                        if progress:
+                            progress.update(task, len(exc.partial))
+                    raise
+                if not chunk:
+                    break
+                output.write(chunk)
+                if progress:
+                    progress.update(task, len(chunk))
+
+    actual_size = part_path.stat().st_size
+    if range_size is not None and actual_size - offset > range_size:
+        raise DiscardPartialDownload("received more bytes than the declared range")
+    if total_size is not None and actual_size > total_size:
+        raise DiscardPartialDownload(f"download larger than expected: wrote {actual_size}, expected {total_size}")
+    if total_size is not None and actual_size != total_size:
+        raise IOError(f"incomplete download: wrote {actual_size} byte(s), expected {total_size} from Content-Length")
+
+
 def download_one(
     opener: urllib.request.OpenerDirector,
     task: DownloadTask,
@@ -735,39 +908,44 @@ def download_one(
     proxy: str | None,
     content_length_func: Callable[[str], int | None] | None,
     progress: ProgressReporter | None,
+    resume: bool = True,
+    opener_factory: Callable[[], urllib.request.OpenerDirector] | None = None,
 ) -> str:
-    if should_skip_existing(
-        opener,
-        task,
-        timeout,
-        size_check,
-        overwrite,
-        overwrite_smaller,
-        heavy_footprint_check,
-        heavy_footprint_min_rows,
-        heavy_footprint_min_ref_fraction,
-        content_length_func,
-    ):
-        if progress:
-            progress.finish_file(task)
-        return f"SKIP {task.dest}"
-
-    task.dest.parent.mkdir(parents=True, exist_ok=True)
     part_path = task.dest.with_suffix(task.dest.suffix + ".part")
 
     last_error: Exception | None = None
-    for attempt in range(1, retries + 1):
+    attempts = max(1, retries)
+    for attempt in range(1, attempts + 1):
         try:
+            request_opener = opener_factory() if opener_factory is not None else opener
+            if should_skip_existing(
+                request_opener,
+                task,
+                timeout,
+                size_check,
+                overwrite,
+                overwrite_smaller,
+                heavy_footprint_check,
+                heavy_footprint_min_rows,
+                heavy_footprint_min_ref_fraction,
+                content_length_func,
+            ):
+                if progress:
+                    progress.add_total(task, task.dest.stat().st_size)
+                    progress.set_saved(task, task.dest.stat().st_size)
+                    progress.finish_file(task)
+                return f"SKIP {task.dest}"
+
+            task.dest.parent.mkdir(parents=True, exist_ok=True)
             expected_size: int | None = None
-            bytes_written = 0
             if size_check:
                 expected_size = (
                     content_length_func(task.url)
                     if content_length_func is not None
-                    else content_length(opener, task.url, timeout=timeout)
+                    else content_length(request_opener, task.url, timeout=timeout)
                 )
             if progress:
-                progress.add_total(expected_size)
+                progress.add_total(task, expected_size)
             if download_backend == "wget":
                 download_with_wget(
                     task,
@@ -780,25 +958,13 @@ def download_one(
                     expected_size=expected_size,
                 )
                 if progress:
+                    progress.set_saved(task, 0)
                     progress.update(task, part_path.stat().st_size)
             else:
-                with opener.open(task.url, timeout=timeout) as response, part_path.open("wb") as output:
-                    if expected_size is None:
-                        length = response.headers.get("Content-Length")
-                        if length and length.isdigit():
-                            expected_size = int(length)
-                    while True:
-                        chunk = response.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        output.write(chunk)
-                        bytes_written += len(chunk)
-                        if progress:
-                            progress.update(task, len(chunk))
-                if expected_size is not None and bytes_written != expected_size:
-                    raise IOError(
-                        f"incomplete download: wrote {bytes_written} byte(s), expected {expected_size} from Content-Length"
-                    )
+                download_with_python(
+                    request_opener, task, part_path, timeout=timeout,
+                    expected_size=expected_size, resume=resume, progress=progress,
+                )
             if heavy_footprint_check and is_meas_fits_path(part_path):
                 ok, reason = validate_heavy_footprints(
                     part_path,
@@ -806,18 +972,25 @@ def download_one(
                     min_ref_fraction=heavy_footprint_min_ref_fraction,
                 )
                 if not ok:
-                    raise IOError(f"bad heavy footprint after download: {reason}")
+                    raise DiscardPartialDownload(f"bad heavy footprint after download: {reason}")
             part_path.replace(task.dest)
+            partial_metadata_path(part_path).unlink(missing_ok=True)
             if progress:
                 progress.finish_file(task)
             return f"OK   {task.dest}"
         except Exception as exc:  # noqa: BLE001 - keep downloader resilient and report context.
             last_error = exc
-            try:
-                part_path.unlink()
-            except FileNotFoundError:
-                pass
-            if attempt < retries:
+            if not resume or download_backend != "python" or isinstance(exc, DiscardPartialDownload):
+                discard_partial(part_path)
+                if progress:
+                    progress.set_saved(task, 0)
+            if attempt < attempts:
+                saved = part_path.stat().st_size if part_path.exists() else 0
+                print(
+                    f"WARN download {task.dest.name}: {type(exc).__name__}: {exc}; "
+                    f"retry {attempt + 1}/{attempts}, partial={saved} byte(s)",
+                    file=sys.stderr,
+                )
                 time.sleep(min(2**attempt, 30))
 
     if progress:
@@ -876,54 +1049,113 @@ def main() -> int:
     }
 
     tasks: list[DownloadTask] = []
-    for band in bands:
+    missing_directories = 0
+    scan_failures = 0
+    scan_jobs = [
+        (band, patch, make_directory_url(args.base_url, band, args.tract, patch))
+        for band in bands
+        for patch in patches
+    ]
+    scan_workers = max(1, args.scan_workers if args.scan_workers is not None else args.workers)
+    recovery_rounds = max(0, args.scan_recovery_rounds)
+    print(f"Scanning {len(scan_jobs)} directory(s) with {scan_workers} worker(s).", flush=True)
+
+    def scan_directory(directory_url: str) -> list[str]:
+        # Recreate authentication handlers for each attempt, including SSL recovery.
+        def new_opener() -> urllib.request.OpenerDirector:
+            return build_opener(directory_url, username, password, proxy=args.proxy)
+
+        return discover_fits_with_retries(
+            opener,
+            directory_url,
+            file_types,
+            timeout=args.timeout,
+            retries=args.scan_retries,
+            delay=args.scan_delay,
+            fetcher=scan_fetcher,
+            opener_factory=new_opener if scan_fetcher is None else None,
+        )
+
+    scanned_urls: dict[int, list[str]] = {}
+    pending_scans = list(enumerate(scan_jobs))
+    for scan_round in range(recovery_rounds + 1):
+        if not pending_scans:
+            break
+        round_workers = scan_workers if scan_round == 0 else 1
+        if scan_round:
+            print(
+                f"Retrying {len(pending_scans)} directory(s) serially "
+                f"(recovery round {scan_round}/{recovery_rounds}).",
+                flush=True,
+            )
+            time.sleep(min(max(0.0, args.scan_delay), 30.0))
+        retry_scans = []
+        prefix = "hsc-scan" if scan_round == 0 else "hsc-scan-recovery"
+        with ThreadPoolExecutor(max_workers=round_workers, thread_name_prefix=prefix) as executor:
+            scan_futures = {
+                executor.submit(scan_directory, directory_url): (index, band, patch, directory_url)
+                for index, (band, patch, directory_url) in pending_scans
+            }
+            for completed, future in enumerate(as_completed(scan_futures), start=1):
+                index, band, patch, directory_url = scan_futures[future]
+                band_dir = band_directory_name(band)
+                if not args.no_progress and sys.stderr.isatty():
+                    print(f"Scanned {band_dir} patch {patch} ({completed}/{len(pending_scans)})", file=sys.stderr)
+                try:
+                    urls = future.result()
+                except NETWORK_ERRORS as exc:
+                    if isinstance(exc, urllib.error.HTTPError):
+                        if exc.code == 404:
+                            missing_directories += 1
+                            print(f"SKIP missing directory (HTTP 404): {directory_url}", file=sys.stderr)
+                            continue
+                        transient = exc.code in RETRYABLE_HTTP_STATUSES
+                        error_text = f"HTTP {exc.code} {exc.reason}"
+                    else:
+                        transient = True
+                        error_text = f"{type(exc).__name__}: {exc}"
+                    if transient and scan_round < recovery_rounds:
+                        retry_scans.append((index, (band, patch, directory_url)))
+                        print(
+                            f"WARN scan {directory_url}: {error_text}; queued for serial recovery",
+                            file=sys.stderr,
+                        )
+                        continue
+                    scan_failures += 1
+                    if transient:
+                        total_attempts = max(1, args.scan_retries) * (scan_round + 1)
+                        error_text += f"; exhausted {total_attempts} scan attempt(s)"
+                    print(f"ERROR {directory_url}: {error_text}", file=sys.stderr)
+                    if isinstance(exc, urllib.error.HTTPError) and exc.code in {401, 403} and not (username and password):
+                        print(
+                            "Authentication may be required. Set HSC_USERNAME/HSC_PASSWORD "
+                            "or use --username USER --ask-password.",
+                            file=sys.stderr,
+                        )
+                    continue
+
+                if not urls:
+                    print(f"WARN no matching FITS links found: {directory_url}", file=sys.stderr)
+                    continue
+                scanned_urls[index] = urls
+        pending_scans = sorted(retry_scans)
+
+    # Keep the original band/patch ordering, regardless of scan completion order.
+    for index, (band, patch, _) in enumerate(scan_jobs):
         band_dir = band_directory_name(band)
-        for patch in patches:
-            directory_url = make_directory_url(args.base_url, band, args.tract, patch)
-            if not args.no_progress and sys.stderr.isatty():
-                print(f"\rScanning {band_dir} patch {patch}...".ljust(80), end="", file=sys.stderr)
-            try:
-                urls = discover_fits_with_retries(
-                    opener,
-                    directory_url,
-                    file_types,
-                    timeout=args.timeout,
-                    retries=args.scan_retries,
-                    delay=args.scan_delay,
-                    fetcher=scan_fetcher,
-                )
-            except urllib.error.HTTPError as exc:
-                print(f"ERROR {directory_url}: HTTP {exc.code} {exc.reason}", file=sys.stderr)
-                if exc.code in {401, 403} and not (username and password):
-                    print(
-                        "Authentication may be required. Set HSC_USERNAME/HSC_PASSWORD "
-                        "or use --username USER --ask-password.",
-                        file=sys.stderr,
-                    )
-                continue
-            except urllib.error.URLError as exc:
-                print(f"ERROR {directory_url}: {exc}", file=sys.stderr)
-                continue
-
-            if not urls:
-                print(f"WARN no matching FITS links found: {directory_url}", file=sys.stderr)
-                continue
-
-            for url in urls:
-                filename = Path(urllib.parse.unquote(urllib.parse.urlparse(url).path)).name
-                dest = args.data_root / str(args.tract) / band_dir / patch / filename
-                tasks.append(DownloadTask(url=url, dest=dest, band=band, patch=patch))
-
-    if not args.no_progress and sys.stderr.isatty():
-        print("\r" + " " * 80 + "\r", end="", file=sys.stderr)
+        for url in scanned_urls.get(index, []):
+            filename = Path(urllib.parse.unquote(urllib.parse.urlparse(url).path)).name
+            dest = args.data_root / str(args.tract) / band_dir / patch / filename
+            tasks.append(DownloadTask(url=url, dest=dest, band=band, patch=patch))
     print(f"Found {len(tasks)} file(s) for {len(bands)} band(s), {len(patches)} patch(es).")
+    print(f"Scan summary: {missing_directories} missing directory(s), {scan_failures} failed scan(s).")
     if not tasks:
         return 1
 
     if args.dry_run:
         for task in tasks:
             print(f"{task.url} -> {task.dest}")
-        return 0
+        return 1 if scan_failures else 0
 
     workers = max(1, args.workers)
     size_check = not args.no_size_check
@@ -954,6 +1186,8 @@ def main() -> int:
                 args.proxy,
                 length_fetcher,
                 progress,
+                resume=not args.no_resume,
+                opener_factory=lambda url=task.url: build_opener(url, username, password, proxy=args.proxy),
             )
             for task in tasks
         ]
@@ -968,8 +1202,12 @@ def main() -> int:
                 failures += 1
     progress.close()
 
-    if failures:
-        print(f"Finished with {failures} failed download(s).", file=sys.stderr)
+    if failures or scan_failures:
+        print(
+            f"Finished with {failures} failed download(s), {scan_failures} failed scan(s). "
+            "Rerun to retry; existing files are checked and skipped according to the selected options.",
+            file=sys.stderr,
+        )
         return 1
     return 0
 

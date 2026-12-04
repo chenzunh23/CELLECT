@@ -140,6 +140,22 @@ case "${ADAM_STATE_LOG:-0}" in
   0|off|false) ;;
   *) echo 'ADAM_STATE_LOG must be 1/0, on/off, or true/false' >&2; exit 1 ;;
 esac
+case "${SAVE_OPTIMIZER_STATE:-0}" in
+  1|on|true) common+=(--save-optimizer-state) ;;
+  0|off|false) ;;
+  *) echo 'SAVE_OPTIMIZER_STATE must be 1/0, on/off, or true/false' >&2; exit 1 ;;
+esac
+if [[ -n ${RESUME:-} ]]; then common+=(--resume "$RESUME"); fi
+if [[ -n ${PREDICTION_TRACE_SCRIPT:-} ]]; then
+  common+=(--prediction-trace-script "$PREDICTION_TRACE_SCRIPT"
+    --prediction-trace-probes "${PREDICTION_TRACE_PROBES:?Set PREDICTION_TRACE_PROBES}"
+    --prediction-trace-start-step "${PREDICTION_TRACE_START_STEP:-1}"
+    --prediction-trace-interval "${PREDICTION_TRACE_INTERVAL:-1}")
+  read -r -a trace_epochs <<< "${PREDICTION_TRACE_EPOCHS:-1 6 15 21 30}"
+  common+=(--prediction-trace-epochs "${trace_epochs[@]}")
+  if [[ -n ${PREDICTION_TRACE_END_STEP:-} ]]; then common+=(--prediction-trace-end-step "$PREDICTION_TRACE_END_STEP"); fi
+  if [[ -n ${PREDICTION_TRACE_OUTPUT:-} ]]; then common+=(--prediction-trace-output "$PREDICTION_TRACE_OUTPUT"); fi
+fi
 if [[ ${GRADIENT_DEBUG:-0} == 1 || -n ${GRADIENT_DEBUG_PROBES:-} ]]; then
   common+=(--gradient-debug
     --gradient-debug-interval "${GRADIENT_DEBUG_INTERVAL:-500}"

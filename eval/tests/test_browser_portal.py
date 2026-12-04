@@ -1,10 +1,12 @@
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import socket
 from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from eval.hsctiles.browser_portal import (
     PortalServer, backends, register_backend, rewrite_urls, unregister_backend,
@@ -17,6 +19,17 @@ class Backend(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.last_path = self.path
+        if self.headers.get('Upgrade', '').lower() == 'websocket':
+            self.send_response(101)
+            self.send_header('Upgrade', 'websocket')
+            self.send_header('Connection', 'Upgrade')
+            self.end_headers()
+            self.wfile.write(b'\x81\x05ready')
+            self.wfile.flush()
+            self.wfile.write(self.rfile.read(4))
+            self.wfile.flush()
+            self.close_connection = True
+            return
         if self.path == '/':
             body = b'<script src="/pages/app.js"></script><img src="/assets/blank.png"><link href="style.css"><script src="app.js"></script>'
             content_type = 'text/html'
@@ -149,8 +162,46 @@ class BrowserPortalTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b'/data/version_A/zarr', body)
 
+    def test_live_server_default_entry(self):
+        self.assertIn(5500, backends(self.registry))
+        self.assertIn(b'/browser/5500/', self.request('/')[2])
+
+    def test_live_server_static_links_and_reload_tunnel(self):
+        with patch('eval.hsctiles.browser_portal.LIVE_SERVER_PORT', self.a.server_port):
+            prefix = f'/browser/{self.a.server_port}'
+            self.assertIn((prefix + '/assets/blank.png').encode(), self.request(prefix + '/')[2])
+            with socket.create_connection(('127.0.0.1', self.portal.server_port), timeout=2) as conn:
+                request = (f'GET {prefix}/analysis/test.html/ws?v=1 HTTP/1.1\r\n'
+                           'Host: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+                conn.sendall(request.encode())
+                handshake = b''
+                while not handshake.endswith(b'\r\n\r\n'):
+                    handshake += conn.recv(1)
+                self.assertIn(b'101 Switching Protocols', handshake)
+                def receive(count):
+                    data = b''
+                    while len(data) < count:
+                        chunk = conn.recv(count - len(data))
+                        self.assertTrue(chunk)
+                        data += chunk
+                    return data
+                self.assertEqual(receive(7), b'\x81\x05ready')
+                conn.sendall(b'\x81\x02ok')
+                self.assertEqual(receive(4), b'\x81\x02ok')
+                self.assertEqual(self.a.last_path, '/analysis/test.html/ws?v=1')
+
 
 class RewriteTest(unittest.TestCase):
+    def test_static_directory_css_and_script_links(self):
+        body = b'''<a href="/analysis/a%20b/">open</a><img src="/plots/x.png"><img src="relative.png"><a href="//other/x">external</a><a href="/browser/5500/plots/x">already proxied</a><style>a{background:url('/plots/bg.png')}</style><script>fetch('/rows.json');let p='/';let file='/data/x.fits';</script>'''
+        result = rewrite_urls(body, '/browser/5500', static=True)
+        for url in (b'/analysis/a%20b/', b'/plots/x.png', b'/plots/bg.png', b'/rows.json'):
+            self.assertIn(b'/browser/5500' + url, result)
+        self.assertIn(b'src="relative.png"', result)
+        self.assertIn(b'href="//other/x"', result)
+        self.assertNotIn(b'/browser/5500/browser/5500', result)
+        self.assertIn(b"let p='/';let file='/data/x.fits'", result)
+
     def test_keeps_science_paths_external_urls_and_queries(self):
         original = b'''{"path":"/data/shared/x.fits","url":"https://other/image/x.png","image_url":"/image/x.png?detect=1&mask_filter=1"}'''
         result = json.loads(rewrite_urls(original, '/browser/8813'))

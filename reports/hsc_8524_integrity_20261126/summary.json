@@ -1,0 +1,1116 @@
+{
+  "root": "/data/czh23/Subaru_products/8524",
+  "audited_at": "2026-11-26T14:18:04.453740+00:00",
+  "files": 2661,
+  "size_bytes": 303775824960,
+  "bands": [
+    {
+      "band": "HSC-G",
+      "patch_dirs": 81,
+      "file_counts": {
+        "calexp": 81,
+        "det": 81,
+        "det_bkgd": 81,
+        "meas": 81
+      },
+      "size_bytes": 36458962560,
+      "invalid": 0,
+      "warnings": 0
+    },
+    {
+      "band": "HSC-I",
+      "patch_dirs": 81,
+      "file_counts": {
+        "calexp": 81,
+        "det": 81,
+        "det_bkgd": 81,
+        "meas": 81
+      },
+      "size_bytes": 37309510080,
+      "invalid": 0,
+      "warnings": 0
+    },
+    {
+      "band": "HSC-R",
+      "patch_dirs": 81,
+      "file_counts": {
+        "calexp": 81,
+        "det": 81,
+        "det_bkgd": 81,
+        "meas": 81
+      },
+      "size_bytes": 35566444800,
+      "invalid": 0,
+      "warnings": 0
+    },
+    {
+      "band": "HSC-Y",
+      "patch_dirs": 81,
+      "file_counts": {
+        "calexp": 81,
+        "det": 81,
+        "det_bkgd": 81,
+        "meas": 81
+      },
+      "size_bytes": 37363849920,
+      "invalid": 0,
+      "warnings": 0
+    },
+    {
+      "band": "HSC-Z",
+      "patch_dirs": 81,
+      "file_counts": {
+        "calexp": 81,
+        "det": 81,
+        "det_bkgd": 81,
+        "meas": 81
+      },
+      "size_bytes": 40659307200,
+      "invalid": 0,
+      "warnings": 0
+    },
+    {
+      "band": "NB0387",
+      "patch_dirs": 78,
+      "file_counts": {
+        "calexp": 78,
+        "det": 78,
+        "det_bkgd": 78,
+        "meas": 78
+      },
+      "size_bytes": 43918634880,
+      "invalid": 0,
+      "warnings": 0
+    },
+    {
+      "band": "NB0816",
+      "patch_dirs": 80,
+      "file_counts": {
+        "calexp": 80,
+        "det": 80,
+        "det_bkgd": 80,
+        "meas": 80
+      },
+      "size_bytes": 30864980160,
+      "invalid": 0,
+      "warnings": 0
+    },
+    {
+      "band": "NB0921",
+      "patch_dirs": 80,
+      "file_counts": {
+        "calexp": 80,
+        "det": 80,
+        "det_bkgd": 80,
+        "meas": 77
+      },
+      "size_bytes": 31484119680,
+      "invalid": 0,
+      "warnings": 0
+    },
+    {
+      "band": "NB1010",
+      "patch_dirs": 23,
+      "file_counts": {
+        "calexp": 23,
+        "det": 23,
+        "det_bkgd": 23,
+        "meas": 23
+      },
+      "size_bytes": 10150015680,
+      "invalid": 0,
+      "warnings": 0
+    }
+  ],
+  "status_counts": {
+    "ok": 2661
+  },
+  "image_hdus_fully_decoded": 5328,
+  "variable_columns_checked": 5868,
+  "checksum_cards": 0,
+  "datasum_cards": 0,
+  "missing_files_in_existing_patches": [
+    {
+      "band": "NB0921",
+      "patch": "5,3",
+      "kind": "meas",
+      "path": "NB0921/5,3/meas-NB0921-8524-5,3.fits"
+    },
+    {
+      "band": "NB0921",
+      "patch": "5,4",
+      "kind": "meas",
+      "path": "NB0921/5,4/meas-NB0921-8524-5,4.fits"
+    },
+    {
+      "band": "NB0921",
+      "patch": "5,5",
+      "kind": "meas",
+      "path": "NB0921/5,5/meas-NB0921-8524-5,5.fits"
+    }
+  ],
+  "absent_patch_directories": [
+    {
+      "band": "NB0387",
+      "patch": "8,0",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB0387",
+      "patch": "8,1",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB0387",
+      "patch": "8,6",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB0816",
+      "patch": "8,0",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB0921",
+      "patch": "8,0",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,0",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,1",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,2",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,3",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,4",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,5",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,6",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,7",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,8",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,0",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,1",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,2",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,3",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,4",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,5",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,6",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,7",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,8",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,0",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,1",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,2",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,3",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,4",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,5",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,6",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,7",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,8",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,0",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,1",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,2",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,3",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,4",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,5",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,6",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,7",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,8",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,0",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,1",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,2",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,3",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,4",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,5",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,6",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,7",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,8",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "5,0",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "5,1",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "5,2",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "5,3",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "5,4",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "5,5",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "6,0",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "6,1",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "6,2",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "7,0",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "7,1",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "8,0",
+      "status": "coverage_not_verified"
+    },
+    {
+      "band": "NB1010",
+      "patch": "8,1",
+      "status": "coverage_not_verified"
+    }
+  ],
+  "partial_files": [
+    {
+      "path": "NB0387/0,8/calexp-NB0387-8524-0,8.fits.part",
+      "size": 119819520,
+      "final_exists": true,
+      "final_size": 119819520,
+      "identical_to_final": true
+    },
+    {
+      "path": "NB0387/1,0/calexp-NB0387-8524-1,0.fits.part",
+      "size": 596062,
+      "final_exists": true,
+      "final_size": 96508800
+    },
+    {
+      "path": "NB0387/1,0/meas-NB0387-8524-1,0.fits.part",
+      "size": 270045,
+      "final_exists": true,
+      "final_size": 104777280
+    },
+    {
+      "path": "NB0387/1,1/calexp-NB0387-8524-1,1.fits.part",
+      "size": 304765,
+      "final_exists": true,
+      "final_size": 124096320
+    },
+    {
+      "path": "NB0387/1,1/det-NB0387-8524-1,1.fits.part",
+      "size": 199026,
+      "final_exists": true,
+      "final_size": 498240
+    },
+    {
+      "path": "NB0387/1,1/meas-NB0387-8524-1,1.fits.part",
+      "size": 164741,
+      "final_exists": true,
+      "final_size": 193305600
+    },
+    {
+      "path": "NB0387/1,2/calexp-NB0387-8524-1,2.fits.part",
+      "size": 124519680,
+      "final_exists": true,
+      "final_size": 124519680,
+      "identical_to_final": true
+    }
+  ],
+  "invalid_files": [],
+  "warning_files": [],
+  "elapsed_seconds": 675.2,
+  "limitations": [
+    "No remote authenticated file manifest, Content-Length or upstream hash comparison.",
+    "Whole missing narrow-band patch directories need coverage verification.",
+    "Without upstream checksums, valid numerical values cannot establish byte-for-byte identity."
+  ],
+  "coverage_log_evidence": [
+    {
+      "band": "NB0387",
+      "patch": "8,0",
+      "historical_404": true
+    },
+    {
+      "band": "NB0387",
+      "patch": "8,1",
+      "historical_404": true
+    },
+    {
+      "band": "NB0387",
+      "patch": "8,6",
+      "historical_404": true
+    },
+    {
+      "band": "NB0816",
+      "patch": "8,0",
+      "historical_404": true
+    },
+    {
+      "band": "NB0921",
+      "patch": "8,0",
+      "historical_404": true
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,0",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,1",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,2",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,3",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,4",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,5",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,6",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,7",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "0,8",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,0",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,1",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,2",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,3",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,4",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,5",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,6",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,7",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "1,8",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,0",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,1",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,2",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,3",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,4",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,5",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,6",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,7",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "2,8",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,0",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,1",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,2",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,3",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,4",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,5",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,6",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,7",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "3,8",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,0",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,1",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,2",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,3",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,4",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,5",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,6",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,7",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "4,8",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "5,0",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "5,1",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "5,2",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "5,3",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "5,4",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "5,5",
+      "historical_404": false
+    },
+    {
+      "band": "NB1010",
+      "patch": "6,0",
+      "historical_404": true
+    },
+    {
+      "band": "NB1010",
+      "patch": "6,1",
+      "historical_404": true
+    },
+    {
+      "band": "NB1010",
+      "patch": "6,2",
+      "historical_404": true
+    },
+    {
+      "band": "NB1010",
+      "patch": "7,0",
+      "historical_404": true
+    },
+    {
+      "band": "NB1010",
+      "patch": "7,1",
+      "historical_404": true
+    },
+    {
+      "band": "NB1010",
+      "patch": "8,0",
+      "historical_404": true
+    },
+    {
+      "band": "NB1010",
+      "patch": "8,1",
+      "historical_404": true
+    }
+  ],
+  "confirmed_failed_missing_files": [
+    {
+      "band": "NB0921",
+      "patch": "5,3",
+      "type": "meas",
+      "relative_path": "NB0921/5,3/meas-NB0921-8524-5,3.fits",
+      "historical_failure": "TLS UNEXPECTED_EOF_WHILE_READING",
+      "source": "tmux preprocess-13 scrollback"
+    },
+    {
+      "band": "NB0921",
+      "patch": "5,4",
+      "type": "meas",
+      "relative_path": "NB0921/5,4/meas-NB0921-8524-5,4.fits",
+      "historical_failure": "TLS UNEXPECTED_EOF_WHILE_READING",
+      "source": "tmux preprocess-13 scrollback"
+    },
+    {
+      "band": "NB0921",
+      "patch": "5,5",
+      "type": "meas",
+      "relative_path": "NB0921/5,5/meas-NB0921-8524-5,5.fits",
+      "historical_failure": "TLS UNEXPECTED_EOF_WHILE_READING",
+      "source": "tmux preprocess-13 scrollback"
+    }
+  ],
+  "patch_intersections": {
+    "broad_bands": {
+      "bands": [
+        "HSC-G",
+        "HSC-I",
+        "HSC-R",
+        "HSC-Y",
+        "HSC-Z"
+      ],
+      "patches": [
+        "0,0",
+        "0,1",
+        "0,2",
+        "0,3",
+        "0,4",
+        "0,5",
+        "0,6",
+        "0,7",
+        "0,8",
+        "1,0",
+        "1,1",
+        "1,2",
+        "1,3",
+        "1,4",
+        "1,5",
+        "1,6",
+        "1,7",
+        "1,8",
+        "2,0",
+        "2,1",
+        "2,2",
+        "2,3",
+        "2,4",
+        "2,5",
+        "2,6",
+        "2,7",
+        "2,8",
+        "3,0",
+        "3,1",
+        "3,2",
+        "3,3",
+        "3,4",
+        "3,5",
+        "3,6",
+        "3,7",
+        "3,8",
+        "4,0",
+        "4,1",
+        "4,2",
+        "4,3",
+        "4,4",
+        "4,5",
+        "4,6",
+        "4,7",
+        "4,8",
+        "5,0",
+        "5,1",
+        "5,2",
+        "5,3",
+        "5,4",
+        "5,5",
+        "5,6",
+        "5,7",
+        "5,8",
+        "6,0",
+        "6,1",
+        "6,2",
+        "6,3",
+        "6,4",
+        "6,5",
+        "6,6",
+        "6,7",
+        "6,8",
+        "7,0",
+        "7,1",
+        "7,2",
+        "7,3",
+        "7,4",
+        "7,5",
+        "7,6",
+        "7,7",
+        "7,8",
+        "8,0",
+        "8,1",
+        "8,2",
+        "8,3",
+        "8,4",
+        "8,5",
+        "8,6",
+        "8,7",
+        "8,8"
+      ]
+    },
+    "all_except_NB1010": {
+      "bands": [
+        "HSC-G",
+        "HSC-I",
+        "HSC-R",
+        "HSC-Y",
+        "HSC-Z",
+        "NB0387",
+        "NB0816",
+        "NB0921"
+      ],
+      "patches": [
+        "0,0",
+        "0,1",
+        "0,2",
+        "0,3",
+        "0,4",
+        "0,5",
+        "0,6",
+        "0,7",
+        "0,8",
+        "1,0",
+        "1,1",
+        "1,2",
+        "1,3",
+        "1,4",
+        "1,5",
+        "1,6",
+        "1,7",
+        "1,8",
+        "2,0",
+        "2,1",
+        "2,2",
+        "2,3",
+        "2,4",
+        "2,5",
+        "2,6",
+        "2,7",
+        "2,8",
+        "3,0",
+        "3,1",
+        "3,2",
+        "3,3",
+        "3,4",
+        "3,5",
+        "3,6",
+        "3,7",
+        "3,8",
+        "4,0",
+        "4,1",
+        "4,2",
+        "4,3",
+        "4,4",
+        "4,5",
+        "4,6",
+        "4,7",
+        "4,8",
+        "5,0",
+        "5,1",
+        "5,2",
+        "5,6",
+        "5,7",
+        "5,8",
+        "6,0",
+        "6,1",
+        "6,2",
+        "6,3",
+        "6,4",
+        "6,5",
+        "6,6",
+        "6,7",
+        "6,8",
+        "7,0",
+        "7,1",
+        "7,2",
+        "7,3",
+        "7,4",
+        "7,5",
+        "7,6",
+        "7,7",
+        "7,8",
+        "8,2",
+        "8,3",
+        "8,4",
+        "8,5",
+        "8,7",
+        "8,8"
+      ]
+    },
+    "all_nine_bands": {
+      "bands": [
+        "HSC-G",
+        "HSC-I",
+        "HSC-R",
+        "HSC-Y",
+        "HSC-Z",
+        "NB0387",
+        "NB0816",
+        "NB0921",
+        "NB1010"
+      ],
+      "patches": [
+        "5,6",
+        "5,7",
+        "5,8",
+        "6,3",
+        "6,4",
+        "6,5",
+        "6,6",
+        "6,7",
+        "6,8",
+        "7,2",
+        "7,3",
+        "7,4",
+        "7,5",
+        "7,6",
+        "7,7",
+        "7,8",
+        "8,2",
+        "8,3",
+        "8,4",
+        "8,5",
+        "8,7",
+        "8,8"
+      ]
+    }
+  },
+  "content_outliers": [
+    {
+      "file_bytes": 16534414080,
+      "large_heavy_rows": 1146,
+      "matched_source_rows": 1146,
+      "parent_counts": [
+        [
+          37490082332020553,
+          1146
+        ]
+      ],
+      "large_pixel_total": 1357332714,
+      "large_payload_bytes": 16287992568,
+      "parent_details": {
+        "id": 37490082332020553,
+        "large_children": 1146,
+        "coord_ra": 0.6097851358167042,
+        "coord_dec": -0.07731341104968523,
+        "deblend_nChild": 3506,
+        "deblend_psfCenter_x": null,
+        "deblend_psfCenter_y": null,
+        "deblend_psf_instFlux": null,
+        "base_FootprintArea_value": 1184409
+      },
+      "band_size_bytes": 43918634880,
+      "band_size_without_outlier_bytes": 27384220800,
+      "path": "NB0387/8,8/meas-NB0387-8524-8,8.fits",
+      "classification": "structurally valid; unusually large heavy-footprint blend family; scientific quality needs inspection"
+    }
+  ]
+}

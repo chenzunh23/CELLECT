@@ -15,6 +15,41 @@ from eval.hsctiles.serve_hsctile_pack_browser import Server, _configure_threaded
 
 
 class DetectStatusTests(unittest.TestCase):
+    def test_export_reserves_session_but_allows_detect(self):
+        server = object.__new__(Server)
+        server._session_lock = threading.Lock()
+        server._start_browser = Mock()
+        state = types.SimpleNamespace(session_name='current', proposal_mode='heatmap', heatmap_threshold=.2)
+        state.detect_page = Mock(return_value={'n_images': 1, 'n_detections': 2})
+        server.browser_state = state
+
+        def export(**options):
+            self.assertFalse(server._session_lock.locked())
+            self.assertTrue(server._export_active)
+            with self.assertRaisesRegex(RuntimeError, 'Export is already running'):
+                server.start_browser({})
+            with self.assertRaisesRegex(RuntimeError, 'export is already running'):
+                server.export_selected({'session_name': 'current'})
+            result = server.detect_page({'page': 3, 'session_name': 'current'})
+            self.assertEqual(result['n_detections'], 2)
+            return {'n_exported': 1}
+
+        state.export_selected = export
+        self.assertEqual(server.export_selected({'session_name': 'current', 'heatmap_threshold': .2}), {'n_exported': 1})
+        self.assertFalse(server._export_active)
+        self.assertFalse(server._session_lock.locked())
+        state.detect_page.assert_called_once_with(3)
+        server._start_browser.assert_not_called()
+        state.export_selected = Mock(side_effect=OSError('disk full'))
+        with self.assertRaisesRegex(OSError, 'disk full'):
+            server.export_selected({})
+        self.assertFalse(server._export_active)
+        state.export_selected.reset_mock()
+        for payload in ({'session_name': 'old'}, {'heatmap_threshold': .5}):
+            with self.assertRaisesRegex(RuntimeError, 'changed'):
+                server.export_selected(payload)
+        state.export_selected.assert_not_called()
+
     def test_session_cannot_be_replaced_during_detection(self):
         server = object.__new__(Server)
         server._session_lock = threading.Lock()
@@ -99,6 +134,15 @@ class DetectStatusTests(unittest.TestCase):
         state._set_detect_progress('inference', completed=0, total=10)
         with state._mask_lock:
             self.assertEqual(state.detect_status()['stage'], 'inference')
+
+    def test_export_inference_does_not_overwrite_interactive_progress(self):
+        state = object.__new__(BrowserState)
+        state.patch = 'test'
+        state._mask_lock = threading.RLock()
+        state._refs_by_tile_slot = lambda: {}
+        state._set_detect_progress = Mock()
+        state._detect_tile_slots([], report_progress=False)
+        state._set_detect_progress.assert_not_called()
 
 
 if __name__ == '__main__':

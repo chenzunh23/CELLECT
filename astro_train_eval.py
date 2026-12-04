@@ -727,6 +727,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fits-hdu", type=int, default=1)
     parser.add_argument("--out-dir", default="./output/astro_cellect2d")
     parser.add_argument("--checkpoint", default=None)
+    parser.add_argument('--resume', default=None, help='Full epoch-boundary resume; requires checkpoint training_state. Keep original total epochs and training recipe.')
+    parser.add_argument('--save-optimizer-state', action=argparse.BooleanOptionalAction, default=False,
+                        help='Include Adam, scheduler, per-rank RNG and completed-epoch progress in all checkpoints.')
+    parser.add_argument('--prediction-trace-script', default=None, help='External Python file exporting Recorder; disabled by default.')
+    parser.add_argument('--prediction-trace-probes', default=None, help='Prepared fixed-input JSON for the external Recorder.')
+    parser.add_argument('--prediction-trace-output', default=None)
+    parser.add_argument('--prediction-trace-epochs', nargs='+', type=int, default=[1,6,15,21,30])
+    parser.add_argument('--prediction-trace-start-step', type=int, default=1)
+    parser.add_argument('--prediction-trace-end-step', type=int, default=None)
+    parser.add_argument('--prediction-trace-interval', type=int, default=1)
     parser.add_argument("--wandb-project", default="Astro_CELLECT2D_SAM")
     parser.add_argument('--adam-state-log', action=argparse.BooleanOptionalAction, default=False,
                         help='Log module-level Adam moments and adaptive update summaries to W&B and local JSONL.')
@@ -1556,6 +1566,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_arg_parser().parse_args()
+    if args.resume:
+        if args.mode != 'train': raise ValueError('--resume requires training mode')
+        if args.checkpoint and Path(args.checkpoint).resolve() != Path(args.resume).resolve():
+            raise ValueError('--resume and --checkpoint must identify the same file')
+        args.checkpoint = args.resume
+        args.save_optimizer_state = True
+    if args.prediction_trace_script and not args.prediction_trace_probes:
+        raise ValueError('--prediction-trace-script requires --prediction-trace-probes')
+    if any(e < 1 for e in args.prediction_trace_epochs):
+        raise ValueError('Prediction trace epochs are one-based positive integers')
     scaling_summary = None
     if int(os.environ.get('RANK', '0')) == 0:
         if args.data_format == 'zarr':
@@ -2036,6 +2056,8 @@ def main() -> None:
                     if args.gradient_debug and args.gradient_debug_hang_timeout > 0:
                         kwargs['worker_init_fn'] = partial(register_worker_stack_dump,
                             output_dir=str(out_dir/'gradient_debug'/'hang_stacks'), rank=rank)
+                if args.save_optimizer_state:
+                    kwargs['generator'] = torch.Generator().manual_seed(int(args.seed) + int(rank))
                 return kwargs
 
             train_sampler = None
@@ -2318,7 +2340,7 @@ def main() -> None:
             ).to(device)
 
         if args.checkpoint:
-            ckpt = torch.load(_expand_path(args.checkpoint), map_location=device)
+            ckpt = torch.load(_expand_path(args.checkpoint), map_location="cpu", weights_only=False)
             state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
             if model_variant == "sam_per_band" and (
                 bool(args.sam_decoder_film) or bool(args.sam_encoder_style_prompt) or bool(args.sam_prompt_ir)
@@ -2361,6 +2383,8 @@ def main() -> None:
                 if isinstance(ckpt, dict) and ckpt.get("EN") is not None:
                     model.EN.load_state_dict(ckpt["EN"])
 
+        if args.checkpoint:
+            del ckpt  # Do not retain a CPU copy of a potentially large Adam state while training.
         model = _compile_sam_mask_decoder_modules(model, args, is_main=is_main)
         model = _compile_sam_runtime_model(model, args, is_main=is_main)
 
@@ -2674,6 +2698,42 @@ def main() -> None:
         best_val = float("inf")
         best_state_cpu: dict[str, torch.Tensor] | None = None
         global_step = 0
+        start_epoch = 0
+        prediction_recorder = None
+        if args.prediction_trace_script:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('external_prediction_trace', _expand_path(args.prediction_trace_script))
+            plugin = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(plugin)
+            trace_error = None
+            try:
+                prediction_recorder = plugin.Recorder(config=args.prediction_trace_probes,
+                    output_dir=args.prediction_trace_output or str(out_dir/'prediction_trace'),
+                    epochs=args.prediction_trace_epochs, start_step=args.prediction_trace_start_step,
+                    end_step=args.prediction_trace_end_step, interval=args.prediction_trace_interval)
+            except Exception as exc:
+                trace_error = repr(exc)
+            trace_errors = [trace_error]
+            if distributed:
+                trace_errors = [None] * world_size
+                dist.all_gather_object(trace_errors, trace_error)
+            if any(trace_errors):raise RuntimeError(f'Prediction trace initialization failed: {trace_errors}')
+        from utils.training_resume import records_digest, restore_training, gather_rng, training_state, atomic_save
+        train_state_digest = records_digest(train_records + val_records)
+        initial_loader_length = len(train_loader)
+        if args.save_optimizer_state and use_zarr_worker_chunks and train_epoch_setter is not None:
+            train_epoch_setter.deterministic_augment = True
+        if args.resume:
+            saved_resume = torch.load(_expand_path(args.resume), map_location='cpu', weights_only=False)
+            if saved_resume.get('loss_weights') != asdict(weights):
+                raise ValueError('Full resume requires unchanged loss configuration; use --checkpoint for a new experiment')
+            if 'training_state' not in saved_resume:
+                raise ValueError('Checkpoint has no optimizer training_state; use --checkpoint for weights-only initialization')
+            start_epoch, global_step, best_val, resumed_phase2 = restore_training(
+                saved_resume['training_state'], optimizer, sam_iteration_scheduler or scheduler,
+                device=device, train_digest=train_state_digest, loader_length=initial_loader_length)
+            del saved_resume
+            if is_main: print(f'[resume] next epoch={start_epoch+1}, global iteration={global_step}; Adam/scheduler/RNG restored',flush=True)
 
         def _wandb_iteration_log(metrics: dict[str, float], step: int) -> None:
             if run is None or not is_main:
@@ -2695,7 +2755,7 @@ def main() -> None:
             else None
         )
 
-        sam_phase2_applied = False
+        sam_phase2_applied = resumed_phase2 if args.resume else False
 
         def _phase2_active(epoch: int) -> bool:
             return (
@@ -2798,7 +2858,7 @@ def main() -> None:
                 if key.startswith(("mask_gt_", "mask_pred_")) or key == "mask_actual_pred_fraction"})
             return filtered
 
-        for epoch in range(args.epochs):
+        for epoch in range(start_epoch, args.epochs):
             phase2_started = _apply_phase2_lrs(epoch)
             epoch_weights = _weights_for_epoch(epoch)
             proposal_frozen = _proposal_frozen(epoch)
@@ -2885,6 +2945,7 @@ def main() -> None:
                 mask_loss_interval_scale=bool(args.mask_loss_interval_scale),
                 gradient_debugger=gradient_debugger,
                 adam_state_logger=adam_state_logger,
+                prediction_recorder=prediction_recorder,
             )
             global_step += len(train_loader) * display_step_scale
 
@@ -2937,6 +2998,7 @@ def main() -> None:
             if scheduler is not None:
                 scheduler.step(float(val_total_tensor.item()))
 
+            checkpoint_rng = gather_rng(device) if args.save_optimizer_state else None
             if is_main:
                 lr_groups = {str(group.get("name", idx)): float(group["lr"]) for idx, group in enumerate(optimizer.param_groups)}
                 effective_mask_outer_weight = (
@@ -3045,15 +3107,20 @@ def main() -> None:
                     val_metrics=val_metrics,
                     det_metrics=det_metrics,
                 )
+                if args.save_optimizer_state:
+                    ckpt['training_state'] = training_state(optimizer, sam_iteration_scheduler or scheduler,
+                        epoch=epoch, global_step=global_step, best_val=min(best_val, float(val_total_tensor.item())),
+                        rng_states=checkpoint_rng, train_digest=train_state_digest,
+                        loader_length=initial_loader_length, phase2_applied=sam_phase2_applied)
                 if args.ckpt_interval < 0:
-                    torch.save(ckpt, out_dir / "last.pt")
-                elif (epoch + 1) % int(args.ckpt_interval) == 0:
-                    torch.save(ckpt, out_dir / f"epoch_{epoch + 1:04d}.pt")
+                    atomic_save(ckpt, out_dir / "last.pt")
+                elif int(args.ckpt_interval)>0 and (epoch + 1) % int(args.ckpt_interval) == 0:
+                    atomic_save(ckpt, out_dir / f"epoch_{epoch + 1:04d}.pt")
                 best_updated = False
                 if val_metrics["total"] < best_val:
                     best_val = val_metrics["total"]
                     best_state_cpu = _state_dict_cpu_copy(eval_model)
-                    torch.save(ckpt, out_dir / "best.pt")
+                    atomic_save(ckpt, out_dir / "best.pt")
                     best_updated = True
                 log_line["best_updated"] = best_updated
                 if (
@@ -3064,7 +3131,7 @@ def main() -> None:
                 ):
                     if best_state_cpu is None:
                         best_state_cpu = _state_dict_cpu_copy(eval_model)
-                        torch.save(ckpt, out_dir / "best.pt")
+                        atomic_save(ckpt, out_dir / "best.pt")
                     current_state = _state_dict_cpu_copy(eval_model)
                     eval_model.load_state_dict(best_state_cpu)
                     pseudo_path = out_dir / "pseudo_labels" / f"epoch_{epoch + 1:04d}.json"

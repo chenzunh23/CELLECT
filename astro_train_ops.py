@@ -2888,6 +2888,7 @@ def run_epoch(
     mask_loss_interval_scale: bool = True,
     gradient_debugger=None,
     adam_state_logger=None,
+    prediction_recorder=None,
 ) -> Dict[str, float]:
     training = optimizer is not None
     model.train(training)
@@ -3022,6 +3023,10 @@ def run_epoch(
         disable=not show_progress,
         unit="global-batch",
     )
+    if training and prediction_recorder is not None:
+        prediction_recorder.maybe_capture(base_model, epoch=epoch_index, batch_step=0,
+            optimizer_step=int(global_step_start)//step_scale, iteration=int(global_step_start),
+            device=device, amp_dtype=amp_dtype, forward_fn=model_forward_with_batch_context)
     for batch_idx, batch in enumerate(loader):
         if watchdog is not None:
             watchdog.mark('data_received', epoch=int(epoch_index), batch=int(batch_idx),
@@ -3224,6 +3229,10 @@ def run_epoch(
                 gradient_debugger.maybe_probe(base_model,optimizer,optimizer_step=optimizer_step,
                     iteration=current_step,epoch=epoch_index,device=device,loss_fn=probe_losses,
                     frozen_prefixes=frozen)
+            if prediction_recorder is not None:
+                prediction_recorder.maybe_capture(base_model, epoch=epoch_index, batch_step=batch_idx+1,
+                    optimizer_step=optimizer_step, iteration=current_step, device=device,
+                    amp_dtype=amp_dtype, forward_fn=model_forward_with_batch_context)
             _sync_debug(debug_this_batch)
             t_step = time.perf_counter()
             _phase_debug(debug_print, "step", t_step - t_backward)

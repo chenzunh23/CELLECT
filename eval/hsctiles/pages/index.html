@@ -45,15 +45,22 @@
             <button class="viewItem" data-view="smooth"><span class="viewCheck"></span><span>Smooth</span></button>
           </div>
         </div>
-        <button id="saveCsv">Save CSV</button>
         <label class="pageControl">Export workers <input id="exportWorkers" type="number" min="1" step="1" value="4" aria-label="Export workers"></label>
         <label class="pageControl">Export title <select id="exportTitleMode" aria-label="Export title">
           <option value="detected">Detected only</option><option value="full">Full</option><option value="none">None</option>
         </select></label>
         <label class="pageControl">Title size <input id="exportTitleFontSize" type="number" min="4" max="256" step="1" value="22"
           title="Font pixels for a 512-pixel-wide image; scales with output width." aria-label="Export title size"></label>
-        <button class="primary" id="export">Export Selected</button>
+        <button class="primary" id="export">Export Selected + CSV + REG</button>
       </div>
+    </div>
+    <div class="controls heatmapControls" id="heatmapControls">
+      <label for="heatmapThreshold">Heatmap threshold</label>
+      <input id="heatmapThresholdSlider" type="range" min="0.01" max="1" step="0.01" value="0.5" aria-label="Heatmap threshold slider">
+      <input id="heatmapThreshold" type="number" min="0.000001" max="1" step="0.01" value="0.5" aria-label="Heatmap threshold">
+      <button id="applyHeatmapThreshold" type="button">Apply</button>
+      <button id="resetHeatmapThreshold" type="button">Reset 0.5</button>
+      <span id="heatmapThresholdStatus">Heatmap checkpoints only</span>
     </div>
   </header>
   <dialog id="datasetDialog" aria-labelledby="datasetDialogTitle">
@@ -110,6 +117,7 @@
       </div>
     </section>
     <p class="status" id="status"></p>
+    <p class="status hidden" id="exportStatus"></p>
     <p id="confidenceLegend" class="hidden" style="font-size:13px">Confidence (pixel argmax, before threshold / NMS):
       <span style="color:#2673ff">■ 1</span> · <span style="color:#00f259">■ 2</span> ·
       <span style="color:#ffd90d">■ 3</span> · <span style="color:#ff0d1a">■ 4</span> · 0 transparent

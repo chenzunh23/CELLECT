@@ -310,6 +310,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(self.state.state_payload())
             elif parsed.path == "/api/detect_page":
                 self._send_json(self.server.detect_page(payload))  # type: ignore[attr-defined]
+            elif parsed.path == "/api/heatmap_threshold":
+                if not self.server._session_lock.acquire(blocking=False):
+                    raise RuntimeError('Browser initialization or detection is running; wait before changing threshold')
+                try:
+                    if self.server._export_active:
+                        raise RuntimeError('Export is running; change the heatmap threshold after export completes')
+                    state = self.state
+                    if payload.get('session_name') and payload['session_name'] != state.session_name:
+                        raise RuntimeError('Browser session changed; reload this page')
+                    self._send_json(state.set_heatmap_threshold(payload['threshold'],payload.get('page')))
+                finally:
+                    self.server._session_lock.release()
             elif parsed.path == "/api/prepare_snr":
                 page = int(payload.get("page", 0))
                 method = str(payload.get("method", "ap2"))
@@ -329,12 +341,7 @@ class Handler(BaseHTTPRequestHandler):
                 mask_paths = self.state.save_selected_masks()
                 self._send_json({"selection_csv": str(path), "n_selected": len(self.state.selected), "n_mask_images": len(mask_paths), "mask_paths": mask_paths})
             elif parsed.path == "/api/export":
-                result = self.state.export_selected(write_png=bool(payload.get("write_png", True)),
-                                                    workers=payload.get("workers"),
-                                                    confidence_view=payload.get("confidence_view"),
-                                                    title_mode=payload.get('title_mode'),
-                                                    title_font_size=payload.get('title_font_size'))
-                self._send_json(result)
+                self._send_json(self.server.export_selected(payload))
             else:
                 self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
         except Exception as exc:
@@ -348,6 +355,7 @@ class Server(ThreadingHTTPServer):
         self.args = args
         self.browser_state: BrowserState | None = None
         self._session_lock = threading.Lock()
+        self._export_active = False
         self._data_quality_preview: DataQualityPreview | None = None
 
     @property
@@ -548,10 +556,40 @@ class Server(ThreadingHTTPServer):
         if not self._session_lock.acquire(blocking=False):
             raise RuntimeError("Browser initialization or detection is already running; wait for it to finish.")
         try:
+            if getattr(self, '_export_active', False):
+                raise RuntimeError('Export is already running; wait before starting a new browser session.')
             self._start_browser(payload)
             return self.browser_state
         finally:
             self._session_lock.release()
+
+    def export_selected(self, payload: dict[str, Any]) -> dict[str, Any]:
+        # Reserve the current session, then let Detect use its routing lock.
+        # BrowserState locks only GPU batches; CPU workers do not hold that lock.
+        if not self._session_lock.acquire(blocking=False):
+            raise RuntimeError('Browser initialization or detection is already running')
+        try:
+            if getattr(self, '_export_active', False):
+                raise RuntimeError('An export is already running; see /api/export_status')
+            state = self.browser_state
+            if state is None:
+                raise RuntimeError('Start the browser before export.')
+            if payload.get('session_name') and payload['session_name'] != state.session_name:
+                raise RuntimeError('Browser session changed; reload this page')
+            if state.proposal_mode == 'heatmap' and payload.get('heatmap_threshold') is not None:
+                if float(payload['heatmap_threshold']) != state.heatmap_threshold:
+                    raise RuntimeError('Heatmap threshold changed in another tab; reload before export')
+            self._export_active = True
+        finally:
+            self._session_lock.release()
+        try:
+            return state.export_selected(write_png=bool(payload.get('write_png', True)),
+                workers=payload.get('workers'), confidence_view=payload.get('confidence_view'),
+                title_mode=payload.get('title_mode'), title_font_size=payload.get('title_font_size'))
+        finally:
+            # Clearing this flag cannot replace the session or touch model data;
+            # it must not wait for a concurrently running Detect to finish.
+            self._export_active = False
 
     def detect_page(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not self._session_lock.acquire(blocking=False):
@@ -761,6 +799,8 @@ def main() -> None:
     parser.add_argument("--anscombe-clip", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--anscombe-scale", type=float, default=1000.0)
     parser.add_argument("--confidence-threshold", type=float, default=2.0)
+    parser.add_argument('--heatmap-threshold', type=float, default=.5,
+                        help='Initial heatmap peak threshold; adjustable in the second toolbar row.')
     parser.add_argument("--confidence-score", default="ordinal_expectation")
     parser.add_argument("--nms-radius", type=int, default=3)
     parser.add_argument("--ztf-nms-radius", type=int, default=2)

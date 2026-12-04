@@ -37,6 +37,39 @@ CUDA_VISIBLE_DEVICES=0 python eval/hsctiles/eval_hsctile_pack.py \
 
 ## Interactive Browser
 
+Heatmap checkpoints have a threshold slider/number input in the **second toolbar
+row**, initially 0.5 (`--heatmap-threshold` sets its startup value). Apply a number
+or release the slider to update centers/Kron from cached logits, floating offsets
+and shapes, without another encoder pass. The continuous heatmap display is
+unchanged. Masks/SNR are invalidated and recomputed on demand for the new centers.
+Other checkpoint types keep their existing detection behavior. Thresholds must
+be in `(0,1]`; local maxima, NMS and plateau merging retain their existing rules.
+
+**Export Selected + CSV + REG** replaces the two separate buttons. It saves both the
+selection CSV and all existing export products. Heatmap exports produce two
+independent trees, for example `default_0p5/` and `final_0p2/`, each with its own
+detection CSV, mandatory detection REGs, PNGs, masks, confidence NPZ, metadata, selection CSV and manifest.
+Both versions use the same frozen selection and retain their own threshold in
+JSON/NPZ. The root manifest lists both versions and `export_versions.json` records
+their paths and counts. Even final=0.5 has separate default/final paths. Exporting
+the default version leaves the active preview unchanged. New centers require
+their own mask decoding when masks are exported; no shape/sharpness filter or
+additional deduplication is applied. Restart the browser backend after updating.
+
+Detection REG is always exported, including `write_png=false` and zero-source
+tiles; there is no REG toggle. Each candidate gets `<candidate>_detections.reg`
+in tile-local coordinates and `<candidate>_detections_parent.reg` in the dataset's
+parent grid (`ref.x0/y0` added). Both are DS9 `image` regions, one-based with
+floating centers, containing yellow center crosses (CSV row ID and score) and
+cyan Kron ellipses wherever finite shape values are available. The rows are the
+same final offset-corrected detections as the CSV, with no extra filtering.
+Parent-grid coordinates refer to the full parent/pointing/patch used by the data
+access, which can differ from an individual detector/pack file for mosaics.
+Use the tile REG on a corresponding science cutout, not a rendered panel with
+titles/axes. Metadata/manifest record `detect_reg_path` and
+`detect_parent_reg_path`. Default/final threshold versions each get their own
+REGs with the correct threshold and count.
+
 Detection export PNGs now default to the centered title `Detected: N`, without
 the source ID or resize suffix. The header uses Arial when installed (otherwise
 Liberation Sans/DejaVu Sans), at 22 pixels per 512-pixel output width. This is
@@ -57,6 +90,16 @@ automatically registers and starts/reuses the portal. For example, browsers on
 8787 and 8813 are accessible at `/browser/8787/` and `/browser/8813/` on port 8800.
 Different tabs retain their own backend, including Detect, masks, SNR, exports,
 and data-quality pages. The portal does not load a model or use a GPU.
+
+VS Code Live Server on **5500** is included automatically as **VS Code Live
+Server** on this same index. Open `http://127.0.0.1:8800/browser/5500/` to browse
+its directories, or replace the old URL's `:5500/` with `:8800/browser/5500/`.
+For example, if Live Server serves your home directory, an analysis page is
+`http://127.0.0.1:8800/browser/5500/analysis/2026-11/2026-11-15/space_six_experiment_evaluation/kron_png/index.html`.
+Directory links, root-relative HTML/CSS resources, redirects, and Live Server's
+WebSocket reload connection use the shared port. Start Live Server in VS Code
+as usual; the portal does not launch it or change its document root. If it is
+stopped, the entry returns a 502 error until Live Server is started again.
 
 Forward **only remote port 8800** using the VS Code Ports panel, then use its
 Forwarded Address in a local browser. The workspace settings enable automatic
@@ -93,7 +136,7 @@ python -c "from eval.hsctiles.browser_portal import register_backend; register_b
 
 Registration and portal logs live in `~/.cache/cellect/browser_portal/`.
 The default portal listens only on loopback and only proxies registered local
-ports. It stays alive when one experiment closes. A stopped backend gives an
+ports plus the fixed Live Server port 5500. It stays alive when one experiment closes. A stopped backend gives an
 explicit 502 error; it cannot silently switch to another experiment.
 Use `--portal-port 0` to disable auto-registration/startup, or choose another
 shared port with `--portal-port PORT` for all instances.
@@ -260,7 +303,13 @@ file layouts and the two noise estimators remain unchanged. Tiles with no detect
 calculation. Manifest/selection order remains stable across worker counts.
 
 The button immediately displays `Exporting ...` while images load and detections
-are prepared; routine page-loading messages do not replace export progress.
+are prepared. Export and interactive detection have separate progress lines.
+During export you can navigate, change selections and run **Detect** on another
+page. The export uses its original patch, selection, view and threshold snapshot;
+changes to selections apply to the next export. GPU encoder/mask work is serialized
+per batch, while SNR, plotting and file writing continue in CPU workers alongside
+the next Detect. A Detect may briefly wait for the current GPU batch. Threshold
+changes and **Go** (session reinitialization) stay disabled until export finishes.
 The browser shows completed/total images and elapsed time. `GET /api/export_status`
 returns progress; `POST /api/export` accepts `{"write_png": true, "workers": 4}`.
 Only one export per browser session can run at a time. Each completed export
@@ -518,3 +567,13 @@ python hsctiles/serve_hsctile_pack_browser.py --hsc-coadd-profile official \
 需要旧的 image-level Zarr 保留块索引时显式使用 `--hsc-grid-mode zarr`；
 这不支持 v2 的多波段 patch 存储格式。
 
+
+
+## Independent native SAM mask lab
+
+Use [serve_native_sam_browser.py](serve_native_sam_browser.py) to compare trained
+ViT-B confidence/heatmap, configurable SExtractor or fixed multiscale DAO detections with an independent,
+frozen official SAM (ViT-B by default). Supports center/bbox/Kron raw-mask prompts,
+SExtractor segmentation prompts, DAO kernel-support seeds, quality/area filters and immutable per-run JSON
+manifests. See [native_sam_README.md](native_sam_README.md) for launch commands,
+scaling, prompt definitions and saved output formats. Registers with port8800.

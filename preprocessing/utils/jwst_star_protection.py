@@ -20,12 +20,21 @@ from .jwst_star_masks import build_star_masks, neighbor_veto, detection_magnitud
 from ..labels import SourceClass as C
 
 
-def bright_star_footprint(prepared, bright, gaia_rows):
-    """Existing Gaia-seeded high/low footprint, now RP<=18 for both families."""
+def bright_star_footprint(prepared, bright, gaia_rows, *, magnitude_key='phot_rp_mean_mag',
+                          magnitude_limit=18., magnitude_inclusive=True):
+    """Gaia-seeded high/low footprint; legacy default remains RP<=18.
+
+    Isolated HSC donor selection explicitly requests G<18; do not relabel G as
+    RP or reuse an RP-selected/official BRIGHT_OBJECT mask for that new policy.
+    """
     from .geometry import component_at
+    if magnitude_key not in {'phot_g_mean_mag','phot_rp_mean_mag'}:
+        raise ValueError('magnitude_key must be Gaia G or RP')
+    if not np.isfinite(magnitude_limit):raise ValueError('Invalid Gaia magnitude limit')
     nonstellar=known_nonstellar_ids()
     stars=[r for r in gaia_rows if int(r.get('source_id',-1)) not in nonstellar
-           and np.isfinite(r.get('phot_rp_mean_mag',np.nan)) and r['phot_rp_mean_mag']<=18.]
+           and np.isfinite(r.get(magnitude_key,np.nan))
+           and (r[magnitude_key]<=magnitude_limit if magnitude_inclusive else r[magnitude_key]<magnitude_limit)]
     if not stars:return np.zeros(bright.shape,bool)
     image=np.asarray(prepared.image if hasattr(prepared,'image') else prepared)
     finite=np.isfinite(image)
@@ -37,7 +46,7 @@ def bright_star_footprint(prepared, bright, gaia_rows):
     touched={component_at(high,float(r['x']),float(r['y']),search_radius=12) for r in stars};touched.discard(0)
     if not touched:return np.zeros(image.shape,bool)
     mask=np.isin(high,list(touched))
-    # Keep every RP-selected seed. A different star on a large bright
+    # Keep every magnitude-selected seed. A different star on a large bright
     # component must not erase a smaller star's protection in the same image.
     seed=ndimage.binary_dilation(mask,iterations=3)
     ids=np.unique(low[seed&(low>0)])

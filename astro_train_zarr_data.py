@@ -322,6 +322,7 @@ class ZarrChunkBatchIterableDataset(IterableDataset):
         self.drop_last = bool(drop_last)
         self.shuffle_within_chunk = bool(shuffle_within_chunk)
         self.equalize_replicas = bool(equalize_replicas)
+        self.deterministic_augment = False
         self.sample_dataset = ZarrCutoutDataset(self.records, augment=augment, **dataset_kwargs)
         self._chunks = _build_zarr_record_chunks(self.records)
         self._preserve_parent_tails = self.drop_last and _new_parent_tail_policy(self.records)
@@ -418,7 +419,16 @@ class ZarrChunkBatchIterableDataset(IterableDataset):
                         # Pooled tails can touch many parents: do not retain a
                         # full decoded chunk for each parent in the worker.
                         _clear_all_zarr_chunk_caches()
-                    samples.append(self.sample_dataset[int(idx)])
+                    if self.deterministic_augment:
+                        # Reproducible flips across epoch-boundary restarts, independent of persistent worker RNG.
+                        previous_rng = random.getstate()
+                        try:
+                            random.seed(self.seed + 1000003*self._epoch_value() + int(idx))
+                            samples.append(self.sample_dataset[int(idx)])
+                        finally:
+                            random.setstate(previous_rng)
+                    else:
+                        samples.append(self.sample_dataset[int(idx)])
                     previous_store = store
                 yield collate_cutouts(samples)
 

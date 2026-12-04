@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import csv
+import copy
 import io
 import json
 import os
@@ -70,6 +71,7 @@ from eval.eval_utils import (  # noqa: E402
     load_cellect_model,
     make_training_rgb,
     select_band_outputs,
+    write_detection_regions,
     zscale_gray,
 )
 from utils.source_snr import SourceSnrConfig, angular_aperture_config, filter_snr_rows, measure_source_snrs, measure_source_snrs_both  # noqa: E402
@@ -981,8 +983,16 @@ class BrowserState:
             self.clip_threshold = 5.0
             self.log_a = 1000.0
         self.confidence_threshold = float(args.confidence_threshold)
+        self.heatmap_threshold = self._validate_heatmap_threshold(getattr(args, 'heatmap_threshold', .5))
+        config_path = self.config or self.checkpoint.parent / 'run_config.json'
+        try:
+            config = json.loads(config_path.read_text())
+            self.proposal_mode = config.get('args', config).get('proposal_mode', 'auto')
+        except (OSError, ValueError):
+            self.proposal_mode = 'auto'
+        if self.proposal_mode == 'heatmap':
+            self.confidence_threshold = self.heatmap_threshold
         self.confidence_score = str(args.confidence_score)
-        self.proposal_mode = 'auto'
         self.nms_radius = int(getattr(args, "active_nms_radius", args.nms_radius))
         self.center_refinement = str(args.center_refinement)
         self.center_refinement_radius = int(args.center_refinement_radius)
@@ -1000,6 +1010,7 @@ class BrowserState:
         self.detect_png_by_token: dict[str, bytes] = {}
         self.input_shape_png_by_token: dict[str, bytes] = {}
         self.detect_rows_by_token: dict[str, list[dict[str, float]]] = {}
+        self._detection_revision = 0
         self.confidence_paths_by_token: dict[str, Path] = {}
         self._confidence_cache = ArrayCache(32 * 1024**2)
         self.snr_rows_by_token_method: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -1279,7 +1290,9 @@ class BrowserState:
             "nms_radius", "center_refinement", "center_refinement_radius",
             "mask_box_scale", "mask_threshold", "amp")} | {
             "mask_branch": "checkpoint_training_multimask",
-            "mask_selection": self.mask_selection}
+            "mask_selection": self.mask_selection,
+            "proposal_mode": getattr(self, 'proposal_mode', 'auto'),
+            "heatmap_threshold": getattr(self, 'heatmap_threshold', .5)}
 
     def _write_manifest(self) -> None:
         payload = {
@@ -1325,6 +1338,8 @@ class BrowserState:
     def state_payload(self) -> dict[str, Any]:
         return {
             "proposal_mode": getattr(self, 'proposal_mode', 'auto'),
+            "heatmap_threshold": getattr(self, 'heatmap_threshold', .5),
+            "heatmap_default_threshold": .5,
             "root": str(self.root),
             "dataset": self.dataset_id,
             "dataset_label": dataset_label(self.dataset_id),
@@ -1428,15 +1443,21 @@ class BrowserState:
                 row["selected"] = ref.token in self.selected
                 row["image_url"] = f"/image/{ref.token}.png"
                 row["input_image_url"] = f"/image/{ref.token}.png?input=1&v={len(self.input_png_by_token)}"
-                row["detected"] = ref.token in self.detect_png_by_token
-                row["detect_image_url"] = f"/image/{ref.token}.png?detect=1&v={len(self.detect_png_by_token)}"
-                row["input_shape_detected"] = ref.token in self.input_shape_png_by_token
-                row["input_shape_image_url"] = f"/image/{ref.token}.png?input_shape=1&detect=1&v={len(self.input_shape_png_by_token)}"
+                # PNGs are disposable render caches. Cached native detections
+                # remain valid after threshold-only decoding, including N=0.
+                row["detected"] = ref.token in self.detect_rows_by_token
+                row["detection_revision"] = getattr(self, '_detection_revision', 0)
+                row["detect_image_url"] = f"/image/{ref.token}.png?detect=1&v={row['detection_revision']}"
+                row["input_shape_detected"] = row['detected']
+                row["input_shape_image_url"] = f"/image/{ref.token}.png?input_shape=1&detect=1&v={row['detection_revision']}"
                 row["n_detections"] = len(self.detect_rows_by_token.get(ref.token, ()))
                 row["confidence_detected"] = ref.token in self.confidence_paths_by_token
                 row["confidence_image_url"] = f"/image/{ref.token}.png?detect=1&confidence=1&shape=0"
                 refs.append(row)
-        return {"page": page_index, "n_pages": self.n_pages, "bands": self._bands_for_patch(self.patch), "tile_ids": sorted(tile_ids), "candidates": refs}
+        return {"page": page_index, "n_pages": self.n_pages, "bands": self._bands_for_patch(self.patch),
+                "tile_ids": sorted(tile_ids), "candidates": refs,
+                "n_detected_images": sum(row['detected'] for row in refs),
+                "n_detections": sum(row['n_detections'] for row in refs)}
 
     def set_selected(self, tokens: list[str], selected: bool) -> None:
         for token in tokens:
@@ -1668,7 +1689,7 @@ class BrowserState:
         with ThreadPoolExecutor(max_workers=self.image_workers, thread_name_prefix="fits-input") as pool:
             return list(pool.map(prepare, refs))
 
-    def _store_masks(self, model, band_outputs, rows, ref):
+    def _store_masks(self, model, band_outputs, rows, ref, *, cache_key=None):
         if not self.make_masks:
             return
         valid = None
@@ -1677,7 +1698,7 @@ class BrowserState:
         masks = decode_masks(model, band_outputs, rows, device=torch.device(self.device_name),
             amp=self.amp, width=ref.width, height=ref.height, chunk_size=self.mask_chunk_size,
             threshold=self.mask_threshold, box_scale=self.mask_box_scale, valid_mask=valid, selection=self.mask_selection)
-        self._mask_cache.put(ref.token, masks)
+        self._mask_cache.put(ref.token if cache_key is None else cache_key, masks)
         self._attach_mask_quality(rows, masks)
         return masks
 
@@ -1708,7 +1729,9 @@ class BrowserState:
         target = self.session_dir / 'confidence' / f'{ref.candidate_id}_confidence.npz'
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.with_suffix('.npz.tmp').open('wb') as handle:
-            np.savez_compressed(handle, **maps, score_mode=self.confidence_score,
+            extra = {key: band_outputs[key].detach().float().cpu().numpy()[0]
+                     for key in ('offset', 'shape') if heatmap and key in band_outputs}
+            np.savez_compressed(handle, **maps, **extra, score_mode=self.confidence_score,
                 checkpoint=str(self.checkpoint), token=ref.token,
                 confidence_threshold=self.confidence_threshold, nms_radius=self.nms_radius,
                 x0=ref.x0, y0=ref.y0, orientation='lower-origin; y increases upward',
@@ -1720,6 +1743,87 @@ class BrowserState:
         target.with_suffix('.npz.tmp').replace(target)
         self.confidence_paths_by_token[ref.token] = target
         self._confidence_cache.put(ref.token, maps['score'] if heatmap else maps['labels'])
+
+    @staticmethod
+    def _validate_heatmap_threshold(value):
+        value = float(value)
+        if not np.isfinite(value) or not 0 < value <= 1:
+            raise ValueError('Heatmap threshold must be finite and greater than 0, up to 1')
+        return value
+
+    def _heatmap_rows(self, ref, threshold):
+        """Decode cached native logits/offsets/shapes; no encoder or new dedup."""
+        threshold = self._validate_heatmap_threshold(threshold)
+        path = self.confidence_paths_by_token[ref.token]
+        with np.load(path) as saved:
+            if saved['logits'].shape[0] != 1 or not all(k in saved for k in ('offset', 'shape')):
+                raise RuntimeError('Cached heatmap lacks offset/shape; run Detect again')
+            outputs = {name: torch.from_numpy(saved[key].copy())[None]
+                       for name, key in [('confidence', 'logits'), ('offset', 'offset'), ('shape', 'shape')]}
+            valid = saved['valid'].astype(bool)
+        return detection_rows(outputs, threshold=threshold, nms_radius=self.nms_radius,
+            confidence_score='heatmap', center_refinement=self.center_refinement,
+            center_refinement_radius=self.center_refinement_radius,
+            width=ref.width, height=ref.height, valid_mask=valid)
+
+    def set_heatmap_threshold(self, threshold, page_index=None):
+        threshold = self._validate_heatmap_threshold(threshold)
+        if getattr(self, 'proposal_mode', '') != 'heatmap':
+            raise ValueError('Heatmap threshold is available only for heatmap checkpoints')
+        if not self._export_lock.acquire(blocking=False):
+            raise RuntimeError('Export is running; change the heatmap threshold after export completes')
+        try:
+            with self._mask_lock:
+                tokens = list(self.detect_rows_by_token)
+                visible = set(tokens)
+                if page_index is not None:
+                    slots = set(self._page_tile_slots(int(page_index)))
+                    visible = {ref.token for ref in self.refs if (ref.tile_id,ref.frame_slot) in slots}
+                if threshold == getattr(self, 'heatmap_threshold', .5):
+                    return dict(heatmap_threshold=threshold, n_redecoded=0, n_requires_detect=0,
+                        n_images=sum(t in visible for t in tokens),
+                        n_detections=sum(len(self.detect_rows_by_token[t]) for t in tokens if t in visible))
+                # Decode first, then commit the new preview in one locked step.
+                decoded = {}
+                missing = []
+                for token in tokens:
+                    if token not in visible:
+                        continue
+                    try:
+                        decoded[token] = self._heatmap_rows(self.ref_by_token[token], threshold)
+                    except (KeyError, RuntimeError):
+                        missing.append(token)
+                self.heatmap_threshold = self.confidence_threshold = threshold
+                for token in list(self.detect_rows_by_token):
+                    if token in decoded:
+                        self.detect_rows_by_token[token] = decoded[token]
+                    else:
+                        self.detect_rows_by_token.pop(token, None)
+                    self.detect_png_by_token.pop(token, None)
+                    self.input_shape_png_by_token.pop(token, None)
+                    for method in ('ap2', 'kron'):
+                        self.snr_rows_by_token_method.pop((token, method), None)
+                self._mask_cache = ArrayCache(self._mask_cache.max_bytes)
+                self._detection_revision = getattr(self, '_detection_revision', 0) + 1
+                self._write_manifest()
+                print(f'[heatmap] threshold={threshold:g} redecoded={len(decoded)} deferred={len(set(tokens)-visible)}',flush=True)
+                return dict(heatmap_threshold=threshold, n_redecoded=len(decoded), n_requires_detect=len(missing),
+                            n_images=len(decoded), n_detections=sum(len(rows) for rows in decoded.values()),
+                            n_deferred=len(set(tokens)-visible))
+        finally:
+            self._export_lock.release()
+
+    def _heatmap_variant_masks(self, ref, rows, threshold):
+        key = ('heatmap_export', ref.token, threshold)
+        masks = self._mask_cache.get(key)
+        if masks is None:
+            model, _ = self._load_model([ref.band])
+            image = torch.from_numpy(self._scaled_input_for_ref(ref)[None,None])
+            outputs = infer_cellect(model=model, image_tensor=image, device=torch.device(self.device_name), amp=self.amp)
+            masks = self._store_masks(model, select_band_outputs(outputs, 0), rows, ref, cache_key=key)
+        if masks is not None:
+            self._attach_mask_quality(rows, masks)
+        return masks
 
     def _confidence_for_token(self, token):
         labels = self._confidence_cache.get(token)
@@ -1957,7 +2061,7 @@ class BrowserState:
                 self.proposal_mode=getattr(getattr(model,'decoder',None),'proposal_mode','ordinal')
                 if self.proposal_mode=='heatmap':
                     self.confidence_score='heatmap'
-                    self.confidence_threshold=.5
+                    self.confidence_threshold=self.heatmap_threshold
                     self.nms_radius=1
                 model._browser_mask_config = dict(cfg or {})
                 self._model_by_bands[key] = (model, dict(cfg or {}))
@@ -1999,11 +2103,14 @@ class BrowserState:
         refs_by_key: dict[tuple[str, int], dict[str, FrameRef]] | None = None,
         *,
         mask_sink: dict[str, Any] | None = None,
+        report_progress: bool = True,
     ) -> dict[str, int]:
         # All encoder/decoder calls share the mask lock. CPU export threads
         # never run inference or create their own model/CUDA context.
+        if report_progress:
+            self._set_detect_progress("waiting_for_model", completed=0, total=len(slots), started=time.perf_counter())
         with self._mask_lock:
-            return self._detect_tile_slots_locked(slots, refs_by_key, mask_sink=mask_sink)
+            return self._detect_tile_slots_locked(slots, refs_by_key, mask_sink=mask_sink, report_progress=report_progress)
 
     def _detect_tile_slots_locked(
         self,
@@ -2011,7 +2118,9 @@ class BrowserState:
         refs_by_key: dict[tuple[str, int], dict[str, FrameRef]] | None = None,
         *,
         mask_sink: dict[str, Any] | None = None,
+        report_progress: bool = True,
     ) -> dict[str, int]:
+        set_progress = self._set_detect_progress if report_progress else lambda *args, **kwargs: None
         started = time.perf_counter()
         refs_by_key = refs_by_key or self._refs_by_tile_slot()
         pending: list[tuple[str, int, dict[str, FrameRef]]] = []
@@ -2021,13 +2130,23 @@ class BrowserState:
             bands = [band for band in self._bands_for_patch(patch) if band in per_band]
             if not bands:
                 continue
+            # Threshold changes defer off-page images. Recover those detections
+            # from raw cached outputs rather than running the encoder again.
+            if getattr(self, 'proposal_mode', '') == 'heatmap':
+                for band in bands:
+                    ref = per_band[band]
+                    if ref.token not in self.detect_rows_by_token and ref.token in self.confidence_paths_by_token:
+                        try:
+                            self.detect_rows_by_token[ref.token] = self._heatmap_rows(ref,self.heatmap_threshold)
+                        except (KeyError, RuntimeError):
+                            pass
             if all(per_band[band].token in self.detect_rows_by_token for band in bands):
                 continue
             pending.append((tile_id, frame_slot, {band: per_band[band] for band in bands}))
         if pending:
             total = sum(len(item[2]) for item in pending)
             completed = 0
-            self._set_detect_progress("loading_model", completed=0, total=total, started=started)
+            set_progress("loading_model", completed=0, total=total, started=started)
             device = torch.device(self.device_name)
             grouped: dict[tuple[str, ...], list[tuple[str, int, dict[str, FrameRef]]]] = {}
             for item in pending:
@@ -2044,7 +2163,7 @@ class BrowserState:
                 for start in range(0, len(group_items), self.detect_batch_size):
                     chunk = group_items[start : start + self.detect_batch_size]
                     try:
-                        self._set_detect_progress("preparing_inputs", completed=completed, total=total, started=started)
+                        set_progress("preparing_inputs", completed=completed, total=total, started=started)
                         raw_by_sample: list[list[np.ndarray]] = []
                         scaled_by_sample = []
                         refs = [per_band[band] for _, _, per_band in chunk for band in bands]
@@ -2054,9 +2173,9 @@ class BrowserState:
                             raw_by_sample.append([value[0] for value in sample])
                             scaled_by_sample.append([value[1] for value in sample])
                         tensor = torch.from_numpy(np.stack(scaled_by_sample, axis=0).astype(np.float32, copy=False))
-                        self._set_detect_progress("inference", completed=completed, total=total, started=started)
+                        set_progress("inference", completed=completed, total=total, started=started)
                         outputs = infer_cellect(model=model, image_tensor=tensor, device=device, amp=self.amp)
-                        self._set_detect_progress("decoding_masks", completed=completed, total=total, started=started)
+                        set_progress("decoding_masks", completed=completed, total=total, started=started)
                         for sample_idx, (_tile_id, _frame_slot, per_band) in enumerate(chunk):
                             sample_outputs = self._select_sample_outputs(outputs, sample_idx)
                             for band_idx, band in enumerate(bands):
@@ -2094,7 +2213,7 @@ class BrowserState:
                                     draw_centers=self.shape_overlay_centers,
                                 )
                                 completed += 1
-                                self._set_detect_progress("decoding_masks", completed=completed, total=total, started=started)
+                                set_progress("decoding_masks", completed=completed, total=total, started=started)
                     except Exception as exc:
                         chunk_ids = ", ".join(f"{tile_id}/slot{slot + 1}" for tile_id, slot, _ in chunk)
                         message = f"detection failed for bands {bands} on {chunk_ids}: {type(exc).__name__}: {exc}"
@@ -2114,7 +2233,8 @@ class BrowserState:
             total_images += sum(per_band[band].token in self.detect_rows_by_token for band in bands)
             total_detections += sum(len(self.detect_rows_by_token.get(per_band[band].token, ())) for band in bands)
         failed = requested_images - total_images
-        self._set_detect_progress("failed" if failed else "done", completed=total_images,
+        self._detection_revision = getattr(self, '_detection_revision', 0) + 1
+        set_progress("failed" if failed else "done", completed=total_images,
                                   total=requested_images, started=started)
         return {"n_images": total_images, "n_detections": total_detections,
                 "n_failed_images": failed, "elapsed_seconds": time.perf_counter() - started,
@@ -2163,7 +2283,7 @@ class BrowserState:
         return path
 
     def _export_ref(self, ref: FrameRef, detect_rows: list[dict[str, Any]], masks: Any,
-                    write_png: bool, confidence_view=None, title_options=None) -> tuple[dict[str, Any], dict[str, float]]:
+                    write_png: bool, confidence_view=None, title_options=None, export_variant=None) -> tuple[dict[str, Any], dict[str, float]]:
         """CPU-only export of one candidate; masks are pinned by the producer."""
         started = last = time.perf_counter()
         timings: dict[str, float] = {}
@@ -2179,7 +2299,8 @@ class BrowserState:
         image = self._raw_image_for_ref(ref)
         detection_image = self._detection_image_for_ref(ref)
         mark("read")
-        out_dir = self.export_dir / ref.tract / ref.patch / ref.band / ref.tile_id
+        export_root = Path(export_variant['root']) if export_variant else self.export_dir
+        out_dir = export_root / ref.tract / ref.patch / ref.band / ref.tile_id
         out_dir.mkdir(parents=True, exist_ok=True)
         stem = ref.candidate_id
         npz_path = out_dir / f"{stem}.npz"
@@ -2190,6 +2311,8 @@ class BrowserState:
         ap2_snr_png_path = out_dir / f"{stem}_ap2_snr_overlay.png"
         kron_snr_png_path = out_dir / f"{stem}_kron_snr_overlay.png"
         detect_csv_path = out_dir / f"{stem}_detections.csv"
+        detect_reg_path = out_dir / f"{stem}_detections.reg"
+        detect_parent_reg_path = out_dir / f"{stem}_detections_parent.reg"
         mask_png_path = out_dir / f"{stem}_mask_overlay.png"
         mask_npz_path = out_dir / f"{stem}_masks.npz"
         if masks is not None:
@@ -2200,7 +2323,13 @@ class BrowserState:
         confidence_npz_path = out_dir / f'{stem}_confidence.npz'
         confidence_png_path = out_dir / f'{stem}_confidence_overlay.png'
         if confidence_source is not None:
-            shutil.copyfile(confidence_source, confidence_npz_path)
+            if export_variant:
+                with np.load(confidence_source) as saved:
+                    arrays = {key:saved[key] for key in saved.files}
+                arrays['confidence_threshold'] = np.asarray(export_variant['threshold'])
+                np.savez_compressed(confidence_npz_path, **arrays)
+            else:
+                shutil.copyfile(confidence_source, confidence_npz_path)
             if write_png:
                 confidence_png_path.write_bytes(self.image_png(ref.token, detect=True,
                     show_shape=False, show_confidence=True,
@@ -2220,6 +2349,18 @@ class BrowserState:
             writer = csv.DictWriter(handle, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(detect_rows)
+        # REG is mandatory, independent of PNG/mask export and source count.
+        # These are the same final offset-corrected rows as the CSV snapshot.
+        reg_metadata = dict(candidate=stem, checkpoint=str(self.checkpoint),
+                            dataset=ref.dataset, tract=ref.tract, patch=ref.patch,
+                            band=ref.band, tile_id=ref.tile_id)
+        if export_variant:
+            reg_metadata.update(export_variant=export_variant['name'],
+                                heatmap_threshold=export_variant['threshold'])
+        write_detection_regions(detect_reg_path, detect_rows,
+                                metadata={**reg_metadata, 'coordinate_frame': 'tile'})
+        write_detection_regions(detect_parent_reg_path, detect_rows, x0=ref.x0, y0=ref.y0,
+                                metadata={**reg_metadata, 'coordinate_frame': 'parent_grid'})
         mark("raw_npz_png_csv")
         if write_png and masks is not None:
             base = _display_input_uint8(detection_image, display_scaling="zscale")
@@ -2278,6 +2419,9 @@ class BrowserState:
             "ap2_snr_png_path": str(ap2_snr_png_path) if write_png else "",
             "kron_snr_png_path": str(kron_snr_png_path) if write_png else "",
             "detect_csv_path": str(detect_csv_path),
+            "detect_reg_path": str(detect_reg_path),
+            "detect_parent_reg_path": str(detect_parent_reg_path),
+            "detection_reg_coordinates": "DS9 image, floating final centers; parent_grid adds ref.x0/y0; both one-based",
             "mask_png_path": str(mask_png_path) if write_png and masks is not None else "",
             "mask_npz_path": str(mask_npz_path) if masks is not None else "",
             "confidence_npz_path": str(confidence_npz_path) if confidence_source is not None else "",
@@ -2292,6 +2436,12 @@ class BrowserState:
             "inference_parameters": self._inference_parameters(),
             "checkpoint": str(self.checkpoint),
         }
+        if export_variant:
+            row['export_variant'] = export_variant['name']
+            row['heatmap_threshold'] = export_variant['threshold']
+            row['inference_parameters'] = {**row['inference_parameters'],
+                                           'confidence_threshold':export_variant['threshold'],
+                                           'heatmap_threshold':export_variant['threshold']}
         (out_dir / f"{stem}.json").write_text(json.dumps(row, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         mark("metadata")
         timings["total"] = time.perf_counter() - started
@@ -2310,14 +2460,64 @@ class BrowserState:
 
     def export_selected(self, write_png: bool = True, *, workers: int | None = None,
                         confidence_view=None, title_mode=None, title_font_size=None) -> dict[str, Any]:
+        if not self._export_lock.acquire(blocking=False):
+            raise RuntimeError("an export is already running; see /api/export_status")
+        try:
+            # Pin the patch, selection and view before any worker/inference wait.
+            # Navigation and new selections apply only to the next export.
+            active_refs = list(self.refs_by_patch[self.patch])
+            selected = set(self.selected)
+            refs = [ref for ref in active_refs if ref.token in selected]
+            refs_by_key = {}
+            for ref in active_refs:
+                refs_by_key.setdefault((ref.tile_id, ref.frame_slot), {})[ref.band] = ref
+            options = dict(workers=workers, confidence_view=copy.deepcopy(confidence_view),
+                           title_mode=title_mode, title_font_size=title_font_size,
+                           refs_snapshot=refs, refs_by_key_snapshot=refs_by_key)
+            heatmap = getattr(self, 'proposal_mode', '') == 'heatmap' or self.confidence_score == 'heatmap'
+            if not heatmap:
+                return self._export_selected_single(write_png, **options)
+            final = self._validate_heatmap_threshold(getattr(self, 'heatmap_threshold', .5))
+            reports = []
+            for name, threshold in [('default', .5), ('final', final)]:
+                tag = format(threshold, '.8g').replace('.', 'p')
+                root = self.export_dir / f'{name}_{tag}'
+                variant = dict(name=name, threshold=threshold, root=str(root))
+                print(f'[export] version={name} heatmap_threshold={threshold:g} root={root}',flush=True)
+                self._set_export_progress(variant=name, heatmap_threshold=threshold)
+                report = self._export_selected_single(write_png, export_variant=variant, **options)
+                reports.append({**variant, **report})
+            selection_csv = self.write_selection_csv(self.export_dir, refs=refs)
+            # Publish only a complete pair. The two versions keep independent
+            # files, masks, SNR tables and manifests, without changing preview.
+            rows = []
+            for report in reports:
+                rows.extend(json.loads(line) for line in (Path(report['root'])/'export_manifest.jsonl').read_text().splitlines())
+            target = self.export_dir/'export_manifest.jsonl'
+            temporary = target.with_suffix('.jsonl.tmp')
+            temporary.write_text(''.join(json.dumps(row,ensure_ascii=False)+'\n' for row in rows))
+            temporary.replace(target)
+            result = dict(out_dir=str(self.export_dir), selection_csv=str(selection_csv),
+                n_exported=len(refs), n_versions=2, n_version_exports=len(rows), versions=reports,
+                n_detections=reports[-1]['n_detections'], workers=reports[-1]['workers'],
+                elapsed_seconds=sum(r['elapsed_seconds'] for r in reports))
+            (self.export_dir/'export_versions.json').write_text(json.dumps(result,indent=2)+'\n')
+            self._set_export_progress(stage='done',completed=len(rows),total=len(rows),variant='both',
+                                      elapsed_seconds=result['elapsed_seconds'])
+            return result
+        finally:
+            self._export_lock.release()
+
+    def _export_selected_single(self, write_png: bool = True, *, workers: int | None = None,
+                        confidence_view=None, title_mode=None, title_font_size=None, export_variant=None,
+                        refs_snapshot=None, refs_by_key_snapshot=None) -> dict[str, Any]:
         workers = self.export_workers if workers is None else int(workers)
         if workers < 1:
             raise ValueError("export workers must be at least 1")
         title_options = export_title_options(
             getattr(self,'export_title_mode','detected') if title_mode is None else title_mode,
             getattr(self,'export_title_font_size',22.) if title_font_size is None else title_font_size)
-        if not self._export_lock.acquire(blocking=False):
-            raise RuntimeError("an export is already running; see /api/export_status")
+        export_root = Path(export_variant['root']) if export_variant else self.export_dir
         started = time.perf_counter()
         self._export_started = started
         timings: list[dict[str, Any]] = []
@@ -2327,15 +2527,15 @@ class BrowserState:
         pending = {}
         try:
             # Snapshot selection and patch before doing any asynchronous work.
-            refs = self.selected_refs()
+            refs = self.selected_refs() if refs_snapshot is None else refs_snapshot
             if not refs:
                 raise RuntimeError("no selected candidates")
-            refs_by_key = self._refs_by_tile_slot()
+            refs_by_key = self._refs_by_tile_slot() if refs_by_key_snapshot is None else refs_by_key_snapshot
             workers = min(workers, len(refs))
             self._set_export_progress(stage="preparing", completed=0, total=len(refs),
                                       workers=workers, elapsed_seconds=0.0, error=None)
-            self.export_dir.mkdir(parents=True, exist_ok=True)
-            selection_csv = self.write_selection_csv(self.export_dir, refs=refs)
+            export_root.mkdir(parents=True, exist_ok=True)
+            selection_csv = self.write_selection_csv(export_root, refs=refs)
             by_slot: dict[tuple[str, int], list[tuple[int, FrameRef]]] = {}
             for index, ref in enumerate(refs):
                 by_slot.setdefault((ref.tile_id, ref.frame_slot), []).append((index, ref))
@@ -2373,27 +2573,33 @@ class BrowserState:
                     # Capture masks while inference is locked; later LRU eviction
                     # cannot cause a worker to re-run the encoder/mask decoder.
                     with self._mask_lock:
-                        self._detect_tile_slots(chunk, refs_by_key, mask_sink=mask_sink)
+                        self._detect_tile_slots(chunk, refs_by_key, mask_sink=mask_sink, report_progress=False)
                         jobs = []
                         for slot in chunk:
                             for index, ref in by_slot[slot]:
                                 if ref.token not in self.detect_rows_by_token:
                                     raise RuntimeError(f"detection failed for {ref.candidate_id}; see server log")
                                 masks = None
+                                rows = self.detect_rows_by_token[ref.token]
+                                alternate = export_variant and export_variant['threshold'] != getattr(self, 'heatmap_threshold', .5)
+                                if alternate:
+                                    rows = self._heatmap_rows(ref, export_variant['threshold'])
                                 if write_png and self.make_masks:
-                                    masks = mask_sink.get(ref.token)
+                                    masks = self._heatmap_variant_masks(ref, rows, export_variant['threshold']) if alternate else mask_sink.get(ref.token)
                                     if masks is None:
                                         if self._mask_cache.get(ref.token) is None:
                                             regenerated_masks += 1
                                         masks = self._masks_for_token(ref.token)
-                                jobs.append((index, ref, self.detect_rows_by_token[ref.token], masks))
+                                # Quality metrics may be attached by another
+                                # request later; CPU workers own their row dicts.
+                                jobs.append((index, ref, copy.deepcopy(rows), masks))
                     detect_seconds += time.perf_counter() - detect_started
                     self._set_export_progress(stage="exporting", elapsed_seconds=time.perf_counter() - started)
                     for index, ref, rows, masks in jobs:
                         while len(pending) >= 2 * workers:
                             collect_done(block=True)
-                        future = pool.submit(self._export_ref, ref, rows, masks, write_png,
-                                             confidence_view, title_options)
+                        arguments = (ref, rows, masks, write_png, confidence_view, title_options)
+                        future = pool.submit(self._export_ref, *arguments, **({'export_variant':export_variant} if export_variant else {}))
                         pending[future] = (index, ref)
                         collect_done()
                     # Only the bounded queue retains this chunk's masks.
@@ -2401,7 +2607,7 @@ class BrowserState:
                     mask_sink.clear()
                 while pending:
                     collect_done(block=True)
-            target = self.export_dir / "export_manifest.jsonl"
+            target = export_root / "export_manifest.jsonl"
             temp = target.with_suffix(".jsonl.tmp")
             with temp.open("w", encoding="utf-8") as handle:
                 for row in manifest:
@@ -2417,7 +2623,7 @@ class BrowserState:
                                       "snr_measurement", "snr_background", "snr_ap2", "snr_kron",
                                       "snr_pngs", "metadata", "total")},
                       "candidates": sorted(timings, key=lambda item: item["index"])}
-            (self.export_dir / "export_timings.json").write_text(
+            (export_root / "export_timings.json").write_text(
                 json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             self._set_export_progress(stage="done", elapsed_seconds=elapsed)
             cpu_times = report["cpu_stage_seconds_sum"]
@@ -2425,9 +2631,9 @@ class BrowserState:
                   f"detection_and_masks={detect_seconds:.2f}s "
                   f"snr_compute_sum={cpu_times['snr_measurement']:.2f}s "
                   f"snr_plot_sum={cpu_times['snr_pngs']:.2f}s", flush=True)
-            return {"n_exported": len(manifest), "out_dir": str(self.export_dir),
+            return {"n_exported": len(manifest), "out_dir": str(export_root),
                     "selection_csv": str(selection_csv), "workers": workers, "elapsed_seconds": elapsed,
-                    "timings_path": str(self.export_dir / "export_timings.json"),
+                    "timings_path": str(export_root / "export_timings.json"),
                     "n_detections": sum(int(row["n_detections"]) for row in manifest)}
         except Exception as exc:
             for future in pending:
@@ -2435,5 +2641,3 @@ class BrowserState:
             self._set_export_progress(stage="error", error=str(exc),
                                       elapsed_seconds=time.perf_counter() - started)
             raise
-        finally:
-            self._export_lock.release()

@@ -76,11 +76,13 @@ class ConfidenceTests(unittest.TestCase):
                 changed=state.image_png(ref.token,detect=True,show_shape=False,show_confidence=True,display_scaling='log')
                 self.assertNotEqual(normal,changed)
                 state.export_selected(workers=1,confidence_view={'display_scaling':'log'})
-            row=json.loads((state.export_dir/'export_manifest.jsonl').read_text())
-            self.assertEqual(Path(row['confidence_png_path']).read_bytes(),changed)
-            self.assertEqual(row['confidence_display_kind'],'heatmap')
-            self.assertEqual(row['confidence_classes'],{})
-            self.assertEqual(row['confidence_value_range'],[0.,1.])
+            rows=[json.loads(line) for line in (state.export_dir/'export_manifest.jsonl').read_text().splitlines()]
+            self.assertEqual([r['export_variant'] for r in rows],['default','final'])
+            for row in rows:
+                self.assertEqual(Path(row['confidence_png_path']).read_bytes(),changed)
+                self.assertEqual(row['confidence_display_kind'],'heatmap')
+                self.assertEqual(row['confidence_classes'],{})
+                self.assertEqual(row['confidence_value_range'],[0.,1.])
 
     def test_earlier_heatmap_npz_without_mode_metadata_is_recognized(self):
         with tempfile.TemporaryDirectory() as tmp:

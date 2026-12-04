@@ -7,6 +7,7 @@ let selectedDataset = 'hsc_raw';
 let showDetect = false;
 let detectBusy = false;
 let exportBusy = false;
+let heatmapThresholdBusy = false;
 let imageVersion = 0;
 let viewShape = true;
 let viewCenter = false;
@@ -21,7 +22,7 @@ let pendingSearchPage = null;
 let lastCandidates = [];
 
 async function fetchJson(url, options) {
-  const res = await fetch(url, options);
+  const res = await fetch(url, {cache: 'no-store', ...options});
   const text = await res.text();
   if (!res.ok) {
     try {
@@ -35,8 +36,13 @@ async function fetchJson(url, options) {
 }
 
 function setStatus(text, isError=false) {
-  // Page/image loading may finish during export; keep export progress visible.
-  if (exportBusy && !isError && !String(text).startsWith('Export')) return;
+  // Export and interactive detection have independent progress lines.
+  if (String(text).startsWith('Export')) {
+    const el = document.getElementById('exportStatus');
+    el.textContent = text;
+    el.className = isError ? 'status error' : 'status';
+    return;
+  }
   if (detectBusy && !isError && !/^(Detect|Running CELLECT)/.test(String(text))) return;
   const el = document.getElementById('status');
   el.textContent = text;
@@ -335,13 +341,14 @@ async function refreshState(updateTitle=true) {
   document.getElementById('detect').textContent = showDetect ? 'Hide Detect' : 'Detect';
   document.getElementById('detect').disabled = detectBusy;
   updateViewMenu();
+  updateHeatmapControls();
   const warningText = state.warnings && state.warnings.length ? ` Warnings: ${state.warnings.join(' | ')}` : '';
   const loadingText = state.dataset === 'jwst_cosmos' ? ' All tiles searchable; 4096×4096 FITS parents load on demand (empty edge tiles included).' : '';
   setStatus(`${state.dataset_label || state.dataset} ${state.patch}: ${state.n_candidates} frames from ${state.n_tiles} spatial tiles; groups/tile=${state.frames_per_tile}; tiles/page=${state.tiles_per_page}; detect batch=${state.detect_batch_size}; nms=${state.nms_radius}; selected ${state.n_selected}. Scaling=${state.scaling_mode}; checkpoint=${state.checkpoint_name}.${loadingText}${warningText}`, Boolean(warningText));
 }
 
 async function startBrowser() {
-  if (startBusy) return;
+  if (startBusy || exportBusy || detectBusy || heatmapThresholdBusy) return;
   const cfg = activeDatasetOptions();
   if (!cfg || !cfg.enabled) {
     setStatus('Selected dataset is not available yet.', true);
@@ -405,13 +412,13 @@ async function loadPage(nextPage, preserveDetect=false) {
   if (!state || !state.started) return;
   if (busy) {
     if (preserveDetect) {
-      window.setTimeout(() => {
-        loadPage(nextPage, preserveDetect).catch(err => setStatus(String(err), true));
-      }, 100);
+      await new Promise(resolve => window.setTimeout(resolve, 100));
+      return loadPage(nextPage, preserveDetect);
     }
     return;
   }
   busy = true;
+  imageVersion += 1;
   if (!preserveDetect) {
     showDetect = false;
     document.getElementById('detect').textContent = 'Detect';
@@ -442,6 +449,7 @@ async function loadPage(nextPage, preserveDetect=false) {
     } else {
       for (const c of payload.candidates) grid.appendChild(candidateCell(c));
     }
+    return payload;
   } catch (err) {
     lastCandidates = [];
     grid.innerHTML = `<div class="empty error">${String(err)}</div>`;
@@ -584,6 +592,7 @@ async function detectPage() {
     return;
   }
   detectBusy = true;
+  updateHeatmapControls();
   const detectSession = state.session_name;
   document.getElementById('detect').disabled = true;
   document.getElementById('detect').textContent = 'Detecting...';
@@ -596,7 +605,7 @@ async function detectPage() {
     try {
       const progress = await fetchJson('/api/detect_status');
       if (detectBusy && !['idle', 'done', 'failed'].includes(progress.stage)) {
-        const label = {loading_model: 'loading model', preparing_inputs: 'reading / scaling inputs',
+        const label = {waiting_for_model: 'waiting for the current model batch', loading_model: 'loading model', preparing_inputs: 'reading / scaling inputs',
           inference: 'model inference', decoding_masks: 'decoding masks'}[progress.stage] || progress.stage;
         setStatus(`Detecting ... ${label}: ${progress.completed}/${progress.total} images, ${Math.round(progress.elapsed_seconds || 0)} s elapsed.`);
       }
@@ -630,25 +639,76 @@ async function detectPage() {
   } finally {
     clearInterval(timer);
     detectBusy = false;
+    updateHeatmapControls();
     document.getElementById('detect').disabled = false;
     document.getElementById('detect').textContent = showDetect ? 'Hide Detect' : 'Detect';
     document.getElementById('viewButton').disabled = false;
   }
 }
 
-async function saveCsv() {
-  const result = await fetchJson('/api/save_selection_csv', {method: 'POST'});
-  setStatus(`Saved ${result.n_selected} selected rows to ${result.selection_csv}; ${result.n_mask_images || 0} mask images saved (normal ZScale).`);
+function updateHeatmapControls() {
+  const heatmap = state && state.proposal_mode === 'heatmap';
+  const disabled = !heatmap || detectBusy || exportBusy || heatmapThresholdBusy;
+  for (const id of ['heatmapThreshold','heatmapThresholdSlider','applyHeatmapThreshold','resetHeatmapThreshold']) {
+    document.getElementById(id).disabled = disabled;
+  }
+  document.getElementById('detect').disabled = detectBusy || heatmapThresholdBusy;
+  document.getElementById('export').disabled = detectBusy || exportBusy || heatmapThresholdBusy;
+  const cfg = activeDatasetOptions();
+  document.getElementById('startButton').disabled = startBusy || detectBusy || exportBusy || heatmapThresholdBusy || !cfg || !cfg.enabled;
+  if (!heatmapThresholdBusy) {
+    const value = state && state.heatmap_threshold != null ? state.heatmap_threshold : .5;
+    document.getElementById('heatmapThreshold').value = value;
+    document.getElementById('heatmapThresholdSlider').value = value;
+  }
+  document.getElementById('heatmapThresholdStatus').textContent = heatmapThresholdBusy ? 'Updating ...' :
+    (heatmap ? `Applied: ${state.heatmap_threshold}; export saves default 0.5 + final.` : 'Heatmap checkpoints only');
+}
+
+async function applyHeatmapThreshold() {
+  if (heatmapThresholdBusy || detectBusy || exportBusy || !state || state.proposal_mode !== 'heatmap') return;
+  const value = Number(document.getElementById('heatmapThreshold').value);
+  if (!Number.isFinite(value) || value <= 0 || value > 1) throw new Error('Heatmap threshold must be greater than 0 and at most 1.');
+  heatmapThresholdBusy = true;
+  updateHeatmapControls();
+  setStatus(`Updating heatmap threshold to ${value} ...`);
+  try {
+    const result = await fetchJson('/api/heatmap_threshold', {method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({threshold:value, page, session_name:state.session_name})});
+    if (result.n_requires_detect) {
+      setStatus('Updating older cached heatmap detections ...');
+      await fetchJson('/api/detect_page', {method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({page,session_name:state.session_name})});
+    }
+    // Applying a threshold to existing results should immediately show those
+    // results, even if the previous overlay was hidden.
+    if (result.n_images || result.n_redecoded || result.n_requires_detect) showDetect = true;
+    await refreshState(false);
+    const payload = await loadPage(page, true);
+    if (payload) {
+      const candidates = payload.candidates || [];
+      const nImages = candidates.filter(c => c.detected).length;
+      const nDetections = candidates.reduce((sum,c) => sum + (c.detected ? Number(c.n_detections || 0) : 0),0);
+      setStatus(`Heatmap threshold ${result.heatmap_threshold}: ${nImages} images, ${nDetections} detections. Images and counts refreshed.`);
+    }
+  } finally {
+    heatmapThresholdBusy = false;
+    updateHeatmapControls();
+  }
 }
 
 async function exportSelected() {
-  if (exportBusy) return;
+  if (exportBusy || heatmapThresholdBusy || detectBusy) return;
+  if (state && state.proposal_mode === 'heatmap' && Number(document.getElementById('heatmapThreshold').value) !== Number(state.heatmap_threshold)) {
+    await applyHeatmapThreshold();
+  }
   const workers = Number(document.getElementById('exportWorkers').value);
   if (!Number.isInteger(workers) || workers < 1) throw new Error('Export workers must be a positive integer.');
   const titleMode = document.getElementById('exportTitleMode').value;
   const titleFontSize = Number(document.getElementById('exportTitleFontSize').value);
   if (!Number.isFinite(titleFontSize) || titleFontSize < 4 || titleFontSize > 256) throw new Error('Title size must be between 4 and 256.');
   exportBusy = true;
+  updateHeatmapControls();
   document.getElementById('export').disabled = true;
   document.getElementById('export').textContent = 'Exporting ...';
   document.getElementById('exportWorkers').disabled = true;
@@ -663,7 +723,8 @@ async function exportSelected() {
       const progress = await fetchJson('/api/export_status');
       if (exportBusy && ['preparing', 'exporting'].includes(progress.stage)) {
         const phase = progress.stage === 'preparing' ? 'loading images / preparing detections' : 'processing / writing files';
-        setStatus(`Exporting ... ${phase}: ${progress.completed}/${progress.total} images, ${progress.workers} workers, ${Math.round(progress.elapsed_seconds || 0)} s elapsed.`);
+        const variant = progress.variant ? ` [${progress.variant}, threshold ${progress.heatmap_threshold}]` : '';
+        setStatus(`Exporting ...${variant} ${phase}: ${progress.completed}/${progress.total} images, ${progress.workers} workers, ${Math.round(progress.elapsed_seconds || 0)} s elapsed.`);
       }
     } catch (_) { /* The export request reports errors. */ }
     finally { polling = false; }
@@ -685,15 +746,20 @@ async function exportSelected() {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({write_png: true, workers, title_mode: titleMode, title_font_size: titleFontSize,
+        session_name: state.session_name, heatmap_threshold: state.heatmap_threshold,
         ...(Object.keys(confidenceView).length ? {confidence_view: confidenceView} : {})})
     });
     const timing = Number.isFinite(result.elapsed_seconds) ? ` in ${result.elapsed_seconds.toFixed(1)} s (${result.workers} workers)` : '';
-    setStatus(`Exported ${result.n_exported} raw frames and ${result.n_detections} detections${timing} to ${result.out_dir}; confidence overlay uses current scaling; mask PNGs use normal ZScale.`);
+    const versions = result.n_versions ? ` Default 0.5 and final versions saved separately.` : '';
+    setStatus(`Exported ${result.n_exported} raw frames and ${result.n_detections} final detections${timing} to ${result.out_dir}; selection CSV: ${result.selection_csv}; detection REG (tile + parent coordinates) saved.${versions}`);
+  } catch (err) {
+    setStatus(`Export failed: ${err}`, true);
+    throw err;
   } finally {
     exportBusy = false;
+    updateHeatmapControls();
     clearInterval(timer);
-    document.getElementById('export').disabled = false;
-    document.getElementById('export').textContent = 'Export Selected';
+    document.getElementById('export').textContent = 'Export Selected + CSV + REG';
     document.getElementById('exportWorkers').disabled = false;
     document.getElementById('exportTitleMode').disabled = false;
     document.getElementById('exportTitleFontSize').disabled = false;
@@ -771,7 +837,21 @@ document.addEventListener('click', (event) => {
   if (menu && !menu.contains(event.target)) document.getElementById('viewDropdown').classList.add('hidden');
 });
 document.getElementById('patchSelect').onchange = () => changePatch().catch(err => setStatus(String(err), true));
-document.getElementById('saveCsv').onclick = () => saveCsv().catch(err => setStatus(String(err), true));
+document.getElementById('heatmapThresholdSlider').oninput = event => {
+  document.getElementById('heatmapThreshold').value = event.target.value;
+};
+document.getElementById('heatmapThresholdSlider').onchange = () => applyHeatmapThreshold().catch(err => setStatus(String(err),true));
+document.getElementById('heatmapThreshold').oninput = event => {
+  document.getElementById('heatmapThresholdSlider').value = event.target.value;
+};
+document.getElementById('heatmapThreshold').onkeydown = event => {
+  if (event.key === 'Enter') applyHeatmapThreshold().catch(err => setStatus(String(err),true));
+};
+document.getElementById('applyHeatmapThreshold').onclick = () => applyHeatmapThreshold().catch(err => setStatus(String(err),true));
+document.getElementById('resetHeatmapThreshold').onclick = () => {
+  document.getElementById('heatmapThreshold').value=.5;
+  applyHeatmapThreshold().catch(err => setStatus(String(err),true));
+};
 document.getElementById('export').onclick = () => exportSelected().catch(err => setStatus(String(err), true));
 document.getElementById('startButton').onclick = () => startBrowser().catch(err => setStatus(String(err), true));
 document.getElementById('viewDataButton').onclick = () => viewData();

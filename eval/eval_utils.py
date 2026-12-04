@@ -351,6 +351,37 @@ def write_reg(path: Path, lines: Sequence[str]) -> None:
     path.write_text("\n".join([*REG_HEADER_IMAGE, *lines]) + "\n", encoding="ascii")
 
 
+def write_detection_regions(
+    path: Path, rows: Sequence[dict[str, float]], *, x0: float = 0., y0: float = 0.,
+    metadata: dict | None = None,
+) -> None:
+    """DS9 image regions: floating final centers and browser-style Kron ellipses.
+
+    Inputs are zero-based pixel centers. Optional offsets put them in the
+    dataset's parent grid; DS9's one-based conversion occurs exactly once.
+    Every detection has a point, including rows without a usable shape.
+    """
+    if not np.isfinite([x0, y0]).all():
+        raise ValueError('Detection REG offsets must be finite')
+    lines = [f'# detections: {len(rows)}',
+             '# DS9 image coordinates: input floating x/y + grid offset + 1',
+             f'# grid_offset_zero_based: {float(x0):.9g},{float(y0):.9g}']
+    if metadata is not None:
+        lines.append('# metadata: ' + json.dumps(metadata, ensure_ascii=True, sort_keys=True))
+    for index, row in enumerate(rows, start=1):
+        x, y = float(row['x']) + x0, float(row['y']) + y0
+        if not np.isfinite([x, y]).all():
+            raise ValueError(f'Detection {index} has nonfinite center coordinates')
+        score = float(row.get('score', float('nan')))
+        tag = f' tag={{det_{index:06d}}}'
+        shape = [float(row.get(key, float('nan'))) for key in ('major', 'minor', 'theta')]
+        if np.isfinite(shape).all():
+            lines.append(ellipse_line(x, y, *shape, color='cyan', width=1) + tag)
+        lines.append(point_line(x, y, color='yellow', width=1,
+                                text=f'id={index} score={score:.9g}') + tag)
+    write_reg(path, lines)
+
+
 def contours(mask: np.ndarray, *, max_vertices: int = 180) -> Iterable[list[tuple[float, float]]]:
     try:
         from skimage import measure
@@ -832,7 +863,7 @@ def make_training_rgb(
         return scale_training_image(image, mode="zscore-no-upper-rgb", clip_threshold=float(clip_threshold))
     if normalized in {"zscore-rawclip-no-upper", "zscore-rawclip-no-upper-rgb"}:
         return scale_training_image(image, mode="zscore-rawclip-no-upper-rgb", clip_threshold=float(clip_threshold))
-    if normalized in {"log-lupton", "lupton-log", "zscore-log-lupton"}:
+    if normalized in {"log-lupton", "lupton-log", "zscore-log-lupton", "zscore-log-lupton-rgb"}:
         return scale_training_image(
             image,
             mode="zscore-log-lupton-rgb",

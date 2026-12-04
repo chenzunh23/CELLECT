@@ -1,0 +1,281 @@
+{
+  "input": "/data/czh23/Subaru_products/8524/NB0387/8,8/calexp-NB0387-8524-8,8.fits",
+  "shape": [
+    4100,
+    4100
+  ],
+  "pixels": 16810000,
+  "local_origin_xy": [
+    31900,
+    31900
+  ],
+  "mask_planes": {
+    "BAD": 0,
+    "BRIGHT_OBJECT": 9,
+    "CLIPPED": 14,
+    "CR": 3,
+    "CROSSTALK": 10,
+    "DETECTED": 5,
+    "DETECTED_NEGATIVE": 6,
+    "EDGE": 4,
+    "INEXACT_PSF": 16,
+    "INTRP": 2,
+    "NOT_DEBLENDED": 11,
+    "NO_DATA": 8,
+    "REJECTED": 13,
+    "SAT": 1,
+    "SENSOR_EDGE": 15,
+    "SUSPECT": 7,
+    "UNMASKEDNAN": 12
+  },
+  "flags": [
+    {
+      "flag": "BAD",
+      "bit": 0,
+      "bit_value": 1,
+      "pixels": 0,
+      "percent": 0.0,
+      "covered_pixels": 0,
+      "percent_of_covered": 0.0,
+      "nodata_overlap_pixels": 0
+    },
+    {
+      "flag": "SAT",
+      "bit": 1,
+      "bit_value": 2,
+      "pixels": 0,
+      "percent": 0.0,
+      "covered_pixels": 0,
+      "percent_of_covered": 0.0,
+      "nodata_overlap_pixels": 0
+    },
+    {
+      "flag": "INTRP",
+      "bit": 2,
+      "bit_value": 4,
+      "pixels": 6670332,
+      "percent": 39.68073765615705,
+      "covered_pixels": 173993,
+      "percent_of_covered": 1.6870149212777112,
+      "nodata_overlap_pixels": 6496339
+    },
+    {
+      "flag": "CR",
+      "bit": 3,
+      "bit_value": 8,
+      "pixels": 173993,
+      "percent": 1.035056513979774,
+      "covered_pixels": 173993,
+      "percent_of_covered": 1.6870149212777112,
+      "nodata_overlap_pixels": 0
+    },
+    {
+      "flag": "EDGE",
+      "bit": 4,
+      "bit_value": 16,
+      "pixels": 98256,
+      "percent": 0.5845092207019631,
+      "covered_pixels": 47816,
+      "percent_of_covered": 0.46361810806075554,
+      "nodata_overlap_pixels": 50440
+    },
+    {
+      "flag": "DETECTED",
+      "bit": 5,
+      "bit_value": 32,
+      "pixels": 355275,
+      "percent": 2.1134741225461036,
+      "covered_pixels": 354114,
+      "percent_of_covered": 3.4334461836587415,
+      "nodata_overlap_pixels": 1161
+    },
+    {
+      "flag": "DETECTED_NEGATIVE",
+      "bit": 6,
+      "bit_value": 64,
+      "pixels": 0,
+      "percent": 0.0,
+      "covered_pixels": 0,
+      "percent_of_covered": 0.0,
+      "nodata_overlap_pixels": 0
+    },
+    {
+      "flag": "SUSPECT",
+      "bit": 7,
+      "bit_value": 128,
+      "pixels": 0,
+      "percent": 0.0,
+      "covered_pixels": 0,
+      "percent_of_covered": 0.0,
+      "nodata_overlap_pixels": 0
+    },
+    {
+      "flag": "NO_DATA",
+      "bit": 8,
+      "bit_value": 256,
+      "pixels": 6496339,
+      "percent": 38.645681142177274,
+      "covered_pixels": 0,
+      "percent_of_covered": 0.0,
+      "nodata_overlap_pixels": 6496339
+    },
+    {
+      "flag": "BRIGHT_OBJECT",
+      "bit": 9,
+      "bit_value": 512,
+      "pixels": 5487767,
+      "percent": 32.64584770969661,
+      "covered_pixels": 3604139,
+      "percent_of_covered": 34.94529246210439,
+      "nodata_overlap_pixels": 1883628
+    },
+    {
+      "flag": "CROSSTALK",
+      "bit": 10,
+      "bit_value": 1024,
+      "pixels": 0,
+      "percent": 0.0,
+      "covered_pixels": 0,
+      "percent_of_covered": 0.0,
+      "nodata_overlap_pixels": 0
+    },
+    {
+      "flag": "NOT_DEBLENDED",
+      "bit": 11,
+      "bit_value": 2048,
+      "pixels": 0,
+      "percent": 0.0,
+      "covered_pixels": 0,
+      "percent_of_covered": 0.0,
+      "nodata_overlap_pixels": 0
+    },
+    {
+      "flag": "UNMASKEDNAN",
+      "bit": 12,
+      "bit_value": 4096,
+      "pixels": 0,
+      "percent": 0.0,
+      "covered_pixels": 0,
+      "percent_of_covered": 0.0,
+      "nodata_overlap_pixels": 0
+    },
+    {
+      "flag": "REJECTED",
+      "bit": 13,
+      "bit_value": 8192,
+      "pixels": 198458,
+      "percent": 1.1805948839976206,
+      "covered_pixels": 178924,
+      "percent_of_covered": 1.7348252962745236,
+      "nodata_overlap_pixels": 19534
+    },
+    {
+      "flag": "CLIPPED",
+      "bit": 14,
+      "bit_value": 16384,
+      "pixels": 120359,
+      "percent": 0.7159964306960143,
+      "covered_pixels": 120359,
+      "percent_of_covered": 1.166986194330025,
+      "nodata_overlap_pixels": 0
+    },
+    {
+      "flag": "SENSOR_EDGE",
+      "bit": 15,
+      "bit_value": 32768,
+      "pixels": 497351,
+      "percent": 2.958661511005354,
+      "covered_pixels": 382040,
+      "percent_of_covered": 3.704213275964762,
+      "nodata_overlap_pixels": 115311
+    },
+    {
+      "flag": "INEXACT_PSF",
+      "bit": 16,
+      "bit_value": 65536,
+      "pixels": 669614,
+      "percent": 3.983426531826294,
+      "covered_pixels": 540978,
+      "percent_of_covered": 5.2452567521852815,
+      "nodata_overlap_pixels": 128636
+    }
+  ],
+  "finite_image": {
+    "count": 16810000,
+    "percent": 100.0
+  },
+  "finite_positive_variance": {
+    "count": 16809988,
+    "percent": 99.99992861392029
+  },
+  "coverage_valid": {
+    "count": 10313661,
+    "percent": 61.354318857822726
+  },
+  "covered_without_bright_object": {
+    "count": 6709522,
+    "percent": 39.91387269482451
+  },
+  "basic_exclusion_flags": [
+    "NO_DATA",
+    "BAD",
+    "SAT",
+    "INTRP",
+    "CR",
+    "EDGE",
+    "UNMASKEDNAN",
+    "BRIGHT_OBJECT"
+  ],
+  "candidate_pixels": {
+    "count": 6565167,
+    "percent": 39.05512790005949
+  },
+  "largest_connected_candidate": {
+    "pixels": 6565000,
+    "percent": 39.05413444378346,
+    "local_bbox_xyxy": [
+      6,
+      6,
+      2527,
+      4094
+    ]
+  },
+  "nodata_inside_intrp": 6496339,
+  "giant_parent": {
+    "parent_id": 37490082332020553,
+    "span_area": 1184409,
+    "on_patch_pixels": 1184409,
+    "ra_deg": 34.93811469210885,
+    "dec_deg": -4.429732152907067,
+    "local_pixel_xy": [
+      2431.774497697361,
+      2739.0209346920383
+    ],
+    "mask_percentages": {
+      "BAD": 0.0,
+      "BRIGHT_OBJECT": 95.23306560487129,
+      "CLIPPED": 2.864466582067512,
+      "CR": 1.3674330404446438,
+      "CROSSTALK": 0.0,
+      "DETECTED": 19.11805803569544,
+      "DETECTED_NEGATIVE": 0.0,
+      "EDGE": 0.47289407628614777,
+      "INEXACT_PSF": 6.843919625737393,
+      "INTRP": 2.394358705480961,
+      "NOT_DEBLENDED": 0.0,
+      "NO_DATA": 1.0269256650363177,
+      "REJECTED": 1.5471851362156146,
+      "SAT": 0.0,
+      "SENSOR_EDGE": 3.7593432674017166,
+      "SUSPECT": 0.0,
+      "UNMASKEDNAN": 0.0
+    }
+  },
+  "notes": [
+    "Flag fractions are nonexclusive and cannot be added.",
+    "Candidate pixels describe only the stated mask/finite-value cuts, not guaranteed scientific quality.",
+    "Mask bit positions come from this file MP_* header cards.",
+    "DETECTED, CLIPPED, REJECTED and INEXACT_PSF are reported separately, not automatically counted as invalid."
+  ],
+  "no_data_or_bright_object_percent": 60.08612730517549
+}

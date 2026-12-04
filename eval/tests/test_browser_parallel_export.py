@@ -1,5 +1,6 @@
 """Export concurrency, format preservation and SNR numerical equivalence."""
 import csv
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import tempfile
@@ -68,7 +69,7 @@ def make_state(root, count=6):
     state._masks_for_token = Mock(side_effect=AssertionError('repeated GPU inference'))
     masks = decode_masks(Mock(spec=['forward_sam_masks']), {}, [], device=torch.device('cpu'), width=32, height=32)
 
-    def detect(slots, refs_by_key, *, mask_sink=None):
+    def detect(slots, refs_by_key, *, mask_sink=None, report_progress=True):
         for slot in slots:
             for ref in refs_by_key[slot].values():
                 state.detect_rows_by_token[ref.token] = []
@@ -82,6 +83,67 @@ def make_state(root, count=6):
 
 
 class ParallelExportTests(unittest.TestCase):
+    def test_mandatory_reg_preserves_float_centers_and_parent_coordinates(self):
+        from dataclasses import replace
+        with tempfile.TemporaryDirectory() as tmp:
+            state = make_state(tmp, 1)
+            ref = replace(state.refs[0], x0=512, y0=2048, x1=544, y1=2080)
+            rows = [dict(x=6.25, y=7.125, major=2.5, minor=1.25, theta=np.pi/4, score=.08),
+                    dict(x=14.625, y=12.875, score=.2)]
+            record, _ = state._export_ref(ref, rows, None, False)
+            tile = Path(record['detect_reg_path']).read_text()
+            parent = Path(record['detect_parent_reg_path']).read_text()
+            self.assertIn('\nimage\n', tile)
+            self.assertIn('point(7.250,8.125)', tile)
+            self.assertIn('ellipse(7.250,8.125,2.500,1.250,45.000)', tile)
+            self.assertIn('point(519.250,2056.125)', parent)
+            self.assertIn('point(527.625,2061.875)', parent)
+            self.assertIn('id=1 score=0.08', tile)
+            self.assertEqual(sum(s.startswith('point(') for s in tile.splitlines()), 2)
+            self.assertEqual(sum(s.startswith('ellipse(') for s in tile.splitlines()), 1)
+            self.assertEqual(len(list(Path(tmp).rglob('*.png'))), 0)
+
+    def test_cpu_export_releases_model_lock_and_owns_detection_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = make_state(tmp, 1)
+            entered, release = threading.Event(), threading.Event()
+            original = state._export_ref
+            original_detect = state._detect_tile_slots
+            row = dict(x=6., y=7., major=2., minor=1., theta=0., score=3.)
+
+            def detect(*args, **kwargs):
+                original_detect(*args, **kwargs)
+                state.detect_rows_by_token['t0'] = [row]
+
+            def cpu_export(*args, **kwargs):
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError('test did not release CPU export')
+                return original(*args, **kwargs)
+
+            state._detect_tile_slots = detect
+            state._export_ref = cpu_export
+            with ThreadPoolExecutor(1) as pool:
+                job = pool.submit(state.export_selected, write_png=False)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    # Another Detect can acquire the same GPU/model lock while
+                    # the export worker is calculating SNR / writing files.
+                    acquired = state._mask_lock.acquire(timeout=.5)
+                    self.assertTrue(acquired, 'CPU export must not own the model lock')
+                    if acquired:
+                        state._mask_lock.release()
+                    row['x'] = 99.  # Live cache changes must not alter export.
+                    state.patch = 'next_patch'
+                    state.selected.clear()
+                finally:
+                    release.set()
+                result = job.result(timeout=5)
+            self.assertEqual(result['n_exported'], 1)
+            path = next(Path(tmp).rglob('*_detections.csv'))
+            with path.open() as handle:
+                self.assertEqual(float(next(csv.DictReader(handle))['x']), 6.)
+
     def test_count_title_is_exact_and_pixels_are_preserved(self):
         from PIL import Image
         a=np.random.default_rng(2).integers(0,256,(512,512,3),dtype=np.uint8)
@@ -141,7 +203,7 @@ class ParallelExportTests(unittest.TestCase):
             self.assertLessEqual(peak, 4)
             self.assertEqual(result['n_exported'], 6)
             for path in serial.export_dir.rglob('*'):
-                if path.suffix in {'.png', '.npz', '.csv'}:
+                if path.suffix in {'.png', '.npz', '.csv', '.reg'}:
                     self.assertEqual(path.read_bytes(), (parallel.export_dir/path.relative_to(serial.export_dir)).read_bytes())
             rows = [json.loads(line) for line in (parallel.export_dir/'export_manifest.jsonl').read_text().splitlines()]
             self.assertEqual([row['token'] for row in rows], [ref.token for ref in parallel.refs])
@@ -157,6 +219,13 @@ class ParallelExportTests(unittest.TestCase):
             self.assertEqual(len(list(Path(tmp).rglob('*.png'))), 0)
             state._masks_for_token.assert_not_called()
             self.assertFalse(state.snr_rows_by_token_method)
+            regs = list(Path(tmp).rglob('*.reg'))
+            self.assertEqual(len(regs), 4)
+            for path in regs:
+                contents = path.read_text()
+                self.assertIn('\nimage\n', contents)
+                self.assertIn('# detections: 0', contents)
+                self.assertNotIn('point(', contents)
 
     def test_duplicate_export_rejected_and_failure_does_not_replace_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:

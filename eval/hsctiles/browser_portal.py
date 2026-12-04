@@ -1,6 +1,6 @@
 """One loopback entry point for independent hsctiles browser processes.
 
-Only explicitly registered loopback ports can be proxied. This module uses the
+Only registered loopback ports and the default Live Server (5500) can be proxied. This module uses the
 standard library and never imports the model, Torch, or any dataset loader.
 """
 from __future__ import annotations
@@ -14,6 +14,8 @@ import json
 import os
 from pathlib import Path
 import re
+import select
+import socket
 import subprocess
 import sys
 import time
@@ -21,16 +23,22 @@ from urllib.parse import urlsplit
 import uuid
 
 DEFAULT_PORT = 8800
+LIVE_SERVER_PORT = 5500
 DEFAULT_REGISTRY = Path.home() / '.cache/cellect/browser_portal'
 IDENTITY = 'cellect-browser-portal'
 HOP_HEADERS = {'connection', 'keep-alive', 'proxy-authenticate',
                'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'}
 # These are URL namespaces, not arbitrary filesystem paths in API metadata.
 ROOT_URL = re.compile(r'''(["'`(])(/(?:api|pages|assets|image|tile_map)/)''')
+STATIC_URL = re.compile(
+    r'''((?:\b(?:href|src|action|poster|data-src)\s*=\s*["']|\burl\(\s*["']?|\b(?:fetch|import|Worker)\(\s*["'`]))/(?!/|browser/\d+(?:/|$))''',
+    re.IGNORECASE)
 
 
-def rewrite_urls(body: bytes, prefix: str) -> bytes:
+def rewrite_urls(body: bytes, prefix: str, *, static: bool = False) -> bytes:
     text = body.decode('utf-8')
+    if static:
+        return STATIC_URL.sub(lambda m: m[1] + prefix + '/', text).encode('utf-8')
     return ROOT_URL.sub(lambda m: m[1] + prefix + m[2], text).encode('utf-8')
 
 
@@ -59,7 +67,9 @@ def unregister_backend(port: int, token: str, registry: Path = DEFAULT_REGISTRY)
 
 
 def backends(registry: Path) -> dict[int, dict]:
-    result = {}
+    # Live Server belongs to VS Code and has no CELLECT registration lifecycle.
+    result = {LIVE_SERVER_PORT: dict(port=LIVE_SERVER_PORT, label='VS Code Live Server',
+                                    root='Static pages · 5500')}
     for path in registry.glob('*.json'):
         try:
             row = json.loads(path.read_text())
@@ -110,7 +120,7 @@ def ensure_portal(port: int = DEFAULT_PORT, registry: Path = DEFAULT_REGISTRY) -
 
 
 class PortalHandler(BaseHTTPRequestHandler):
-    server_version = 'CellectBrowserPortal/1.0'
+    server_version = 'CellectBrowserPortal/1.1'
 
     def log_message(self, format, *args):
         print(f'{self.address_string()} - {format % args}', flush=True)
@@ -163,6 +173,9 @@ a{color:#175eae;font-size:20px}small{overflow-wrap:anywhere}li div{margin:8px 0;
             self.end_headers()
             return
         path = match[2] + ('?' + parsed.query if parsed.query else '')
+        if port == LIVE_SERVER_PORT and self.headers.get('Upgrade', '').lower() == 'websocket':
+            self.proxy_websocket(port, path)
+            return
         if self.headers.get('Transfer-Encoding'):
             self.send_json({'error': 'chunked requests are not supported'}, 400)
             return
@@ -184,7 +197,7 @@ a{color:#175eae;font-size:20px}small{overflow-wrap:anywhere}li div{margin:8px 0;
             response = conn.getresponse()
             content_type = response.getheader('Content-Type', 'application/octet-stream')
             textual = any(x in content_type for x in ('text/', 'json', 'javascript'))
-            translated = rewrite_urls(response.read(), prefix) if textual and self.command != 'HEAD' else None
+            translated = rewrite_urls(response.read(), prefix, static=port == LIVE_SERVER_PORT) if textual and self.command != 'HEAD' else None
             self.send_response(response.status)
             for key, value in response.getheaders():
                 if key.lower() in HOP_HEADERS | {'content-length', 'server', 'date', 'cache-control'}:
@@ -210,6 +223,45 @@ a{color:#175eae;font-size:20px}small{overflow-wrap:anywhere}li div{margin:8px 0;
                 self.send_json({'error': f'browser {port} is unavailable: {exc}; check its server log'}, 502)
         finally:
             conn.close()
+
+    def proxy_websocket(self, port: int, path: str):
+        """Tunnel Live Server's reload socket without decoding WebSocket frames."""
+        self.close_connection = True
+        upgraded = False
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=10) as upstream:
+                headers = [(k, v) for k, v in self.headers.items() if k.lower() != 'host']
+                request = f'GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n'
+                request += ''.join(f'{k}: {v}\r\n' for k, v in headers) + '\r\n'
+                upstream.sendall(request.encode('latin-1'))
+                # Read just the handshake, leaving any immediate reload frame intact.
+                handshake = bytearray()
+                while not handshake.endswith(b'\r\n\r\n'):
+                    chunk = upstream.recv(1)
+                    if not chunk or len(handshake) >= 65536:
+                        raise OSError('invalid WebSocket handshake from Live Server')
+                    handshake.extend(chunk)
+                if handshake.split(b'\r\n', 1)[0].split()[1] != b'101':
+                    raise OSError('Live Server rejected the WebSocket upgrade')
+                self.wfile.write(handshake)
+                self.wfile.flush()
+                upgraded = True
+                upstream.settimeout(self.server.request_timeout)
+                self.connection.settimeout(self.server.request_timeout)
+                sockets = (upstream, self.connection)
+                while True:
+                    ready, _, _ = select.select(sockets, [], [], self.server.request_timeout)
+                    if not ready:
+                        return
+                    for source in ready:
+                        chunk = source.recv(65536)
+                        if not chunk:
+                            return
+                        target = self.connection if source is upstream else upstream
+                        target.sendall(chunk)
+        except OSError as exc:
+            if not upgraded:
+                self.send_json({'error': f'Live Server WebSocket unavailable: {exc}'}, 502)
 
     def handle_request(self):
         path = urlsplit(self.path).path

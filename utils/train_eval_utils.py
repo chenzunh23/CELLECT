@@ -584,6 +584,16 @@ class WarmupStepIterationLR:
     def get_last_lr(self) -> list[float]:
         return [float(group["lr"]) for group in self.optimizer.param_groups]
 
+    def load_state_dict(self, state: dict[str, object]) -> None:
+        self.total_steps = int(state['total_steps'])
+        self.warmup_steps = int(state['warmup_steps'])
+        self.drop_steps = tuple(state['drop_steps'])
+        self.drop_gamma = float(state['drop_gamma'])
+        self.step_index = int(state['step_index'])
+        for idx, group in enumerate(self.optimizer.param_groups):
+            group['base_lr'] = float(state['group_base_lrs'][str(group.get('name', idx))])
+        self._apply_lrs()
+
 
 def checkpoint_payload(
     model: nn.Module,

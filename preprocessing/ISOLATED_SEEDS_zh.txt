@@ -1,0 +1,79 @@
+第一轮孤立源模型候选规则（V3逐波段源库；可靠主体核心沿用V2）
+
+入口：preprocessing.utils.isolated_seed_policy.IsolatedSeedPolicy / evaluate_band
+这套规则只筛选用于源模型/混叠仿真的候选，不改现有SourceClass、SAM默认训练配置、或已有Zarr。
+
+普通候选：每个波段独立要求clean，catalog/可信重测SNR>10；一个源至少一个波段通过即可保留。
+不再要求所有展示波段同时clean/同时通过；其他波段缺少形态标签，不当成空mask负样本。
+旧V1/V2图库的多波段交集和100/30例限额不代表全区域源库数量。
+天基Kron孤立gap>1.25；HSC等地基gap>1。
+gap沿用现有保守分离轴判定d/(h_i+h_j)，不是面积比。
+邻居池不能按clean/SNR裁剪：包括ignore、dropped、未导出及插入的源；无Kron的源保留有说明的guard。
+
+DAO输入必须full_coadd，并用相同原生像素坐标的宽、深、未去混叠检测footprint。
+不再要求单个DAO响应峰，而是单个可靠亮度主体。DAO score>3只提供额外的近邻检查位置，不作为源个数；即使没有DAO候选，可靠的主亮度核也可通过。
+DAO峰在整个footprint内收集，不再限制在1Kron内。3是滤波空白噪声标定后的DAO响应分数，不是原始像素I/sigma。
+当前审计：固定5x5 sigma0.8、11x11 sigma2、merge1.5，背景/RMS32，真实上下文64；footprint为SExtractor threshold0.8、minarea5、无deblend/CLEAN、PSF/morph尺度平滑后的主连通域。
+宽支持区不按原始像素3sigma截断，但形态审核使用 R=footprint & valid & ((I-background)>3*sigma_ref)。
+按8连通计算：最大连通域/总3sigma区域面积 >=0.8，且最大连通域面积严格>16像素（17才通过）。
+先测量，后考虑清理；禁止先填洞、膨胀、闭运算再让指标通过。最大连通域必须关联到当前prompt，不能把大近邻误当主体。
+
+可靠主体判据（启发式初版，不等于物理去混叠真值）：
+  QC图平滑sigma=max(0.5px,0.25*PSF_FWHM)，仅用于核心/鞍点判断，不修改科学图、原生PSF或上述形态面积。
+  使用排除所有目录邻居的空白像素标定平滑噪声；没有可信空白噪声即拒绝。
+  DAO位置沿亮度上升归到亮度极大值，同一个极大值的多个响应不再算多源。
+  主核需要>=5倍滤波空白噪声；第二主体需同时有>=5峰高、>=3峰-鞍点突出度、足够的峰上方分支面积及分离。
+  最小分支面积=max(2,ceil(0.25*Gaussian_PSF_beam_area))，最小分离=0.75*PSF_FWHM。
+  距离更近但突出度>=6的双核单独标为ambiguous，不静默并成单源。
+  所有数值在IsolatedSeedPolicy中可配置，审计保存每个核心的鞍点、突出度和面积，便于校准。
+
+V3通过后的mask清理（preprocessing.utils.source_footprints）：
+  不合格者立即返回，绝不进入正则化，不输出其mask/模板；只保留拒绝原因供计数。
+  通过者依次：取最大8连通域 -> 填孔一次 -> 原始raw3总面积>100时，以float mask做sigma=1px高斯，>=0.5二值化。
+  没有第四步：不再取主域、不再填孔、不做闭运算、不再检查清理后碰撞。原来的Kron/Gaia/近邻/触边检查仍在清理前进行。
+  本轮不做父子嵌套、不合并父子mask，也不改变老训练流程的segmentation.py行为。
+  这只处理二值mask，不平滑科学图；raw3与深footprint保留，不将正则化mask冒充逐像素阈值真值。
+
+Gaia亮星否决：HSC phot_g_mean_mag<18，JWST phot_rp_mean_mag<18（这里R指Gaia RP，不是Johnson R）。
+与该调查的扩张Kron或实际footprint任一接触就否决，无源自身的亮度豁免。
+HSC G选择重新生成mask，不能拿旧RP<=18或官方BRIGHT_OBJECT平面冒充G<18筛选。
+jwst_star_protection.bright_star_footprint新增可选magnitude_key/limit/inclusive参数；旧默认RP<=18不变。
+
+Abell x+01_y+00的蓝端例外：本次额外保留5个孤立class4小源。
+仅在显式allow_blue_strict_center=True时class4可作为该波段候选，class3等不会自动放开；SNR/Kron/DAO/Gaia规则仍需通过。
+该蓝端候选需F115W>10，蓝检测tag、或F115W-F444W<-0.3、或红端SNR<3，并且先选紧致几何(a<=6)；F115W支持区<=300像素。
+无官方Kron的蓝源以3px guard做初筛，随后用实际footprint与所有邻居的1.25Kron再检查，图上明确标为guard。
+F115W通过即作为蓝源入画；F250M/F444W分别判断是否可用，不通过的波段标DISPLAY ONLY。
+这些源原来的strict-center类别不改变，也未自动生成训练mask。
+
+V1编号不变的重审入口（旧171例，不重新凑数）：
+  /home/czh23/analysis/2026-11/2026-11-27/isolated_seed_v2_audit/review.py
+  --region {COSMOS_1727_P19,Abell_x00_y00,Abell_x01_y00,HSC_4_5}
+默认每50个新源保存退出，再次执行自动续跑；report.py生成页面和校验结果。
+reviewer_notes.json保存用户已指出的光晕/多源/破碎问题，人工hold与自动规则结果分开存储；正面例子不硬编码白名单。
+
+使用V2从完整候选池重新选样（必须指定新目录，不覆盖V1）：
+  /home/czh23/analysis/2026-11/2026-11-27/isolated_seed_v1_audit/audit.py
+  --region {COSMOS_1727_P19,Abell_x00_y00,Abell_x01_y00,HSC_4_5}
+  --output /home/czh23/analysis/2026-11/2026-11-27/isolated_seed_v2_candidates
+默认每150个新增尝试保存并退出，再次执行自动断点续跑；不会重复已完成尝试。
+归档的V1输出不允许混入V2决策。新筛选的selected.csv只有通过候选，仍需后续源模型质量审核。
+所有候选approved_training_label=False，仍需模型信号质量审核。
+
+完整区域逐波段统计（无100/30例限额；按640px上下文任务并行/断点续跑）：
+  python /home/czh23/analysis/2026-11/2026-11-27/isolated_seed_v3_full/scan.py \
+    --output /home/czh23/analysis/2026-11/2026-11-27/isolated_seed_v3_full/results --workers 16
+  candidate classification快照仍是此前原生星表/已保存clean分类；不重新分类或改写Zarr。
+  人工已指出的污染源继续拒绝；此前明确指定的5个蓝端class4例外单独计数，不全局放开strict-center-only。
+  统计同时给每波段、区域源ID并集、所有波段交集及拒绝阶段，源数不等于源-波段对数。
+
+参考SourceAware extended_all保存部分通过的COSMOS/Abell观测footprint：
+  python /home/czh23/analysis/2026-11/2026-11-27/isolated_seed_v3_full/export.py \
+    --results /home/czh23/analysis/2026-11/2026-11-27/isolated_seed_v3_full/results --samples-per-band 20 --workers 8
+  这是通过者中的面积分层子集（加显式蓝端例外），不是统计数量上限。
+  不照搬SourceAware的64x64、至少6波段或展源r50筛选。保存可变大小原生切图、SCI、BACKGROUND、RESIDUAL、VALID、FOOTPRINT、RAW3、TARGET、TEMPLATE、TEMPLATE3及RA_DEG/DEC_DEG。
+  TARGET为前三步正则化的raw3；FOOTPRINT为较深支持区；TEMPLATE为深支持内正残差归一化；TEMPLATE3为TARGET内正残差归一化。
+  原始signed残差始终保留。TEMPLATE未去噪且已含本波段PSF，不是内禀无噪声通量模型，后续插入不能无意再卷积一次相同PSF。
+  SCI的WCS按真实裁剪修正，没有旋转、翻转或重采样；按[source_id,band]存储，缺失波段不造假。
+
+测试：PYTHONPATH=/home/czh23/CELLECT python -m unittest preprocessing.tests.test_isolated_seed_policy preprocessing.tests.test_reliable_body -q
