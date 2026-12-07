@@ -728,7 +728,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out-dir", default="./output/astro_cellect2d")
     parser.add_argument("--checkpoint", default=None)
     parser.add_argument('--resume', default=None, help='Full epoch-boundary resume; requires checkpoint training_state. Keep original total epochs and training recipe.')
-    parser.add_argument('--save-optimizer-state', action=argparse.BooleanOptionalAction, default=False,
+    parser.add_argument('--save-optimizer-state', action=argparse.BooleanOptionalAction, default=True,
                         help='Include Adam, scheduler, per-rank RNG and completed-epoch progress in all checkpoints.')
     parser.add_argument('--prediction-trace-script', default=None, help='External Python file exporting Recorder; disabled by default.')
     parser.add_argument('--prediction-trace-probes', default=None, help='Prepared fixed-input JSON for the external Recorder.')
@@ -1246,6 +1246,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Class weights for --confidence-loss-mode ce_hard, ordered by confidence level 0..4.",
     )
     parser.add_argument(
+        "--confidence-cumulative-weight",
+        type=float,
+        default=0.0,
+        help="Add this weight times cumulative ordinal BCE to ce_hard; 0 keeps the original CE.",
+    )
+    parser.add_argument(
         "--small-shape-loss-weight",
         type=float,
         default=0.0,
@@ -1566,6 +1572,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_arg_parser().parse_args()
+    if not np.isfinite(args.confidence_cumulative_weight) or args.confidence_cumulative_weight < 0:
+        raise ValueError('--confidence-cumulative-weight must be finite and nonnegative')
     if args.resume:
         if args.mode != 'train': raise ValueError('--resume requires training mode')
         if args.checkpoint and Path(args.checkpoint).resolve() != Path(args.resume).resolve():
@@ -1661,6 +1669,8 @@ def main() -> None:
         del saved
     if args.proposal_mode is None:args.proposal_mode=inferred_proposal['proposal_mode']
     if args.heatmap_image_fusion is None:args.heatmap_image_fusion=inferred_proposal['heatmap_image_fusion']
+    if args.confidence_cumulative_weight and (args.proposal_mode != 'ordinal' or args.confidence_loss_mode != 'ce_hard'):
+        raise ValueError('--confidence-cumulative-weight requires ordinal proposals and --confidence-loss-mode ce_hard')
     if args.proposal_mode=='heatmap':
         if args.model_variant!='sam_per_band' or args.data_format!='zarr':
             raise ValueError('Heatmap proposal currently requires sam_per_band and Zarr sparse GT')
@@ -1870,9 +1880,10 @@ def main() -> None:
         if args.proposal_mode=='heatmap' and args.heatmap_sigma_mode=='psf-ee':
             from preprocessing.utils.heatmap_sigma import resolve_sigma
             from astro_train_zarr_data import _parse_zarr_uri
+            from utils.cold_zarr import read_zarr_store_attrs
             stores={_parse_zarr_uri(rec.image_paths[0])[0] for rec in train_records+val_records}
             for store in sorted(stores):
-                meta=json.loads((store/'.zattrs').read_text())
+                meta=read_zarr_store_attrs(store)
                 calibration={k:meta.get(k) for k in ('confidence_config','image_fits','reference_fits','patch','dataset')}
                 for band in meta['bands']:
                     resolve_sigma(json.dumps(calibration,sort_keys=True),band,args.heatmap_psf_ee_root,
@@ -1897,6 +1908,7 @@ def main() -> None:
             heatmap_psf_ee_root=args.heatmap_psf_ee_root,offset_center_size=args.offset_center_size,
             offset_loss_weight=args.offset_loss_weight,
             confidence_ce_weights=tuple(float(v) for v in args.confidence_ce_weights),
+            confidence_cumulative_weight=float(args.confidence_cumulative_weight),
             style_router_loss_weight=(
                 float(args.style_router_loss_weight) if bool(args.sam_encoder_style_prompt) else 0.0
             ),
@@ -2725,7 +2737,11 @@ def main() -> None:
             train_epoch_setter.deterministic_augment = True
         if args.resume:
             saved_resume = torch.load(_expand_path(args.resume), map_location='cpu', weights_only=False)
-            if saved_resume.get('loss_weights') != asdict(weights):
+            saved_weights = saved_resume.get('loss_weights')
+            if isinstance(saved_weights, dict):
+                # Checkpoints written before this optional loss are exact CE-only resumes.
+                saved_weights = {"confidence_cumulative_weight": 0.0, **saved_weights}
+            if saved_weights != asdict(weights):
                 raise ValueError('Full resume requires unchanged loss configuration; use --checkpoint for a new experiment')
             if 'training_state' not in saved_resume:
                 raise ValueError('Checkpoint has no optimizer training_state; use --checkpoint for weights-only initialization')
@@ -2817,6 +2833,9 @@ def main() -> None:
             }
             if float(active_weights.confidence_outer_weight) > 0.0 and "confidence" in metrics:
                 filtered["confidence"] = float(metrics["confidence"])
+                for name in ("confidence_ce", "confidence_cumulative"):
+                    if name in metrics:
+                        filtered[name] = float(metrics[name])
             if float(active_weights.segmentation_outer_weight) > 0.0 and "seg" in metrics:
                 filtered["seg"] = float(metrics["seg"])
             if float(active_weights.shape_outer_weight) > 0.0 and "shape" in metrics:

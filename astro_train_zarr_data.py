@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 import multiprocessing as mp
-import os
 import random
 import weakref
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Dict, Iterator, Sequence
 
@@ -19,10 +18,8 @@ from torch.utils.data import Dataset, IterableDataset, Sampler, get_worker_info
 
 from astro_train_data import CutoutRecord, collate_cutouts
 from utils.instance_mask_data import read_instance_targets, flip_instance_targets
-
-
-def _read_json(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
+from utils.cold_zarr import (cold_archive, is_cold_zarr, iter_zarr_stores,
+                            read_zarr_file, read_zarr_store_attrs, zarr_store_stem)
 
 
 def _decode_fixed_utf8(arr: np.ndarray) -> list[str]:
@@ -33,7 +30,7 @@ def _decode_fixed_utf8(arr: np.ndarray) -> list[str]:
 
 
 def _infer_group_from_store_name(store: Path) -> str:
-    stem = Path(store).stem
+    stem = zarr_store_stem(store)
     if "__" not in stem:
         return ""
     suffix = stem.split("__", 1)[1]
@@ -50,20 +47,28 @@ class _ArrayMeta:
 class PatchZarrReader:
     def __init__(self, root: Path) -> None:
         self.root = Path(root).expanduser().resolve()
-        self.attrs = _read_json(self.root / ".zattrs")
+        self.attrs = read_zarr_store_attrs(self.root)
+        self._cold = is_cold_zarr(self.root)
         self._meta: Dict[str, _ArrayMeta] = {}
-        self._logical_chunk0: int | None = None
-        self._chunk_cache: Dict[str, np.ndarray] = {}
+        self._presence: Dict[str, bool] = {}
+        self._chunk_cache: Dict[str, tuple[int, np.ndarray]] = {}
         self._full_cache: Dict[str, np.ndarray] = {}
 
     def has_array(self, name: str) -> bool:
-        return (self.root / name / ".zarray").is_file()
+        if name not in self._presence:
+            if self._cold:
+                self._presence[name] = f"{name}/.zarray" in cold_archive(self.root).entries
+            else:
+                self._presence[name] = (self.root / name / ".zarray").is_file()
+        return self._presence[name]
 
     def meta(self, name: str) -> _ArrayMeta:
         cached = self._meta.get(name)
         if cached is not None:
             return cached
-        raw = _read_json(self.root / name / ".zarray")
+        raw = json.loads(read_zarr_file(self.root, f"{name}/.zarray"))
+        if raw.get("compressor") or raw.get("filters"):
+            raise ValueError(f"Unsupported underlying array codec: {self.root}/{name}; expected CELLECT raw v2")
         meta = _ArrayMeta(
             shape=tuple(int(v) for v in raw["shape"]),
             chunks=tuple(int(v) for v in raw["chunks"]),
@@ -72,27 +77,34 @@ class PatchZarrReader:
         self._meta[name] = meta
         return meta
 
-    def _chunk_path(self, name: str, index: Sequence[int]) -> Path:
-        return self.root / name / ".".join(str(int(v)) for v in index)
+    def _read_chunk(self, name: str, index: Sequence[int]):
+        key = name + "/" + ".".join(str(int(v)) for v in index)
+        return read_zarr_file(self.root, key)
 
     def read_first_axis(self, name: str, idx: int) -> np.ndarray:
         meta = self.meta(name)
         chunk0 = int(idx) // meta.chunks[0]
         local = int(idx) - chunk0 * meta.chunks[0]
-        if self._logical_chunk0 != chunk0:
-            self._logical_chunk0 = chunk0
-            self._chunk_cache.clear()
-        data = self._chunk_cache.get(name)
-        if data is None:
+        cached = self._chunk_cache.get(name)
+        if cached is None or cached[0] != chunk0:
             chunk_index = (chunk0,) + tuple(0 for _ in meta.shape[1:])
             first = min(meta.chunks[0], meta.shape[0] - chunk0 * meta.chunks[0])
             chunk_shape = (first,) + meta.shape[1:]
-            data = np.frombuffer(self._chunk_path(name, chunk_index).read_bytes(), dtype=meta.dtype).reshape(chunk_shape)
-            self._chunk_cache[name] = data
+            data = np.frombuffer(self._read_chunk(name, chunk_index), dtype=meta.dtype)
+            # CELLECT writes a short edge chunk; also accept explicitly padded
+            # v2 tails. This does not change the logical sample order.
+            spatial_size = int(np.prod(meta.shape[1:], dtype=np.int64))
+            if data.size == meta.chunks[0] * spatial_size:
+                data = data[:first * spatial_size]
+            data = data.reshape(chunk_shape)
+            # Backfilled arrays can have a different chunk length from images.
+            # Their chunk transitions must not evict unchanged image/label data.
+            self._chunk_cache[name] = (chunk0, data)
+        else:
+            data = cached[1]
         return np.asarray(data[local]).copy()
 
     def clear_chunk_cache(self) -> None:
-        self._logical_chunk0 = None
         self._chunk_cache.clear()
 
     def read_full_small(self, name: str) -> np.ndarray:
@@ -102,11 +114,24 @@ class PatchZarrReader:
         meta = self.meta(name)
         if 0 in meta.shape:
             return np.zeros(meta.shape, dtype=meta.dtype)
-        path = self._chunk_path(name, tuple(0 for _ in meta.shape))
-        chunk = np.frombuffer(path.read_bytes(), dtype=meta.dtype).reshape(meta.shape)
+        chunk = np.frombuffer(self._read_chunk(name, tuple(0 for _ in meta.shape)), dtype=meta.dtype).reshape(meta.shape)
         out = np.asarray(chunk).copy()
         self._full_cache[name] = out
         return out
+
+    @cached_property
+    def shape_source_aux(self) -> tuple[np.ndarray, np.ndarray | None]:
+        """Read and validate immutable per-store eligibility/weight arrays once."""
+        ids = self.read_full_small("shape_source_ids")
+        weights = (self.read_full_small("shape_source_weights").astype(np.float32, copy=False)
+                   if self.has_array("shape_source_weights") else np.ones(len(ids), np.float32))
+        eligible = (self.read_full_small("shape_source_moment_eligible")
+                    if self.has_array("shape_source_moment_eligible") else None)
+        if eligible is not None and (eligible.shape != ids.shape or not np.isin(eligible, [0, 1]).all()):
+            raise ValueError("Invalid source moment eligibility in Zarr store")
+        if weights.shape != ids.shape or not np.isfinite(weights).all() or np.any(weights <= 0):
+            raise ValueError("Invalid source weights in Zarr store")
+        return weights, eligible
 
 
 _READER_REGISTRY: "weakref.WeakValueDictionary[str, PatchZarrReader]" = weakref.WeakValueDictionary()
@@ -461,7 +486,7 @@ def discover_zarr_records(
     max_records: int | None = None,
 ) -> list[CutoutRecord]:
     root = Path(root).expanduser().resolve()
-    stores = sorted(root.rglob("*.zarr"))
+    stores = iter_zarr_stores(root)
     records: list[CutoutRecord] = []
     wanted_bands = tuple(str(band) for band in bands)
     for store in stores:
@@ -469,12 +494,12 @@ def discover_zarr_records(
         try:
             reader = PatchZarrReader(store)
         except (FileNotFoundError, json.JSONDecodeError) as exc:
-            if not manifest_path.exists():
+            if not is_cold_zarr(store) and not manifest_path.exists():
                 print(f"[zarr] skip incomplete store without manifest: {store} ({exc})", flush=True)
                 continue
             raise
         attrs = reader.attrs
-        if attrs.get("format") == "cellect_direct_patch_zarr" and not manifest_path.exists():
+        if attrs.get("format") == "cellect_direct_patch_zarr" and not is_cold_zarr(store) and not manifest_path.exists():
             print(f"[zarr] skip incomplete direct store without manifest: {store}", flush=True)
             continue
         if bool(attrs.get("image_level_training", False)):
@@ -488,7 +513,7 @@ def discover_zarr_records(
         tile_names = _decode_fixed_utf8(reader.read_full_small("tile_name"))
         dataset_sources = _decode_fixed_utf8(reader.read_full_small("dataset_source"))
         tract = str(attrs.get("tract", ""))
-        patch = str(attrs.get("patch", store.stem))
+        patch = str(attrs.get("patch", zarr_store_stem(store)))
         try:
             rel_root = str(store.parent.relative_to(root))
         except ValueError:
@@ -530,7 +555,8 @@ def zarr_image_input_roots(root: Path, *, hsc_root=None, space_root=None) -> dic
     for name,value in supplied.items():
         path=Path(value).expanduser().resolve()
         if (path/'zarr').is_dir():path=path/'zarr'
-        if not path.is_dir():raise FileNotFoundError(f'{name} Zarr root does not exist: {path}')
+        if not (path.is_dir() or (is_cold_zarr(path) and path.is_file())):
+            raise FileNotFoundError(f'{name} Zarr root does not exist: {path}')
         result[name]=path
     return result
 
@@ -549,26 +575,17 @@ def _image_store_readers(root: Path, *, hsc_root=None, space_root=None):
     for family,path in inputs.items():grouped.setdefault(path,set()).add(family)
     seen=set()
     for base,families in grouped.items():
-        stores=[]
-        if base.name.endswith('.zarr'):stores=[base]
-        else:
-            # A store's arrays/chunks are leaves, not more datasets. Pruning
-            # also excludes hidden interrupted publications and scratch parts.
-            for folder,dirs,_ in os.walk(base):
-                for name in dirs:
-                    if name.endswith('.zarr') and not name.startswith('.'):stores.append(Path(folder)/name)
-                dirs[:]=sorted(d for d in dirs if not d.endswith('.zarr') and not d.startswith('.') and d!='_parts')
-        for store in sorted(stores):
+        for store in iter_zarr_stores(base):
             resolved=store.resolve()
             if resolved in seen:continue
             manifest=store.parent/f'{store.name}_manifest.json'
             try:reader=PatchZarrReader(store)
             except (FileNotFoundError,json.JSONDecodeError) as exc:
-                if not manifest.exists():
+                if not is_cold_zarr(store) and not manifest.exists():
                     print(f'[zarr] skip incomplete store without manifest: {store} ({exc})',flush=True);continue
                 raise
             attrs=reader.attrs
-            if attrs.get('format')=='cellect_direct_patch_zarr' and not manifest.exists():
+            if attrs.get('format')=='cellect_direct_patch_zarr' and not is_cold_zarr(store) and not manifest.exists():
                 print(f'[zarr] skip incomplete direct store without manifest: {store}',flush=True);continue
             if not attrs.get('image_level_training',False) or len(attrs.get('bands',[]))!=1:continue
             if 'all' not in families and _image_store_family(attrs) not in families:continue
@@ -594,8 +611,8 @@ def log_zarr_scaling(root: Path, *, hsc_root=None, space_root=None, bands=(), im
             root, hsc_root=hsc_root, space_root=space_root))
     else:
         root = Path(root).expanduser().resolve()
-        paths = [root] if root.name.endswith('.zarr') else sorted(root.rglob('*.zarr'))
-        stores = ((p, _read_json(p/'.zattrs')) for p in paths if (p/'.zattrs').is_file())
+        stores = ((p, read_zarr_store_attrs(p)) for p in iter_zarr_stores(root)
+                  if is_cold_zarr(p) or (p/'.zattrs').is_file())
     definitions = {}
     for path, attrs in stores:
         if wanted and not wanted.intersection(map(str, attrs.get('bands', []))):
@@ -654,7 +671,7 @@ def discover_zarr_image_records(
             _decode_fixed_utf8(reader.read_full_small("dataset_source")) if reader.has_array("dataset_source") else []
         )
         tract = str(attrs.get("tract", ""))
-        patch = str(attrs.get("patch", store.stem.split("__", 1)[0]))
+        patch = str(attrs.get("patch", zarr_store_stem(store).split("__", 1)[0]))
         store_group = _infer_group_from_store_name(store)
         try:
             rel_root = str(store.parent.relative_to(input_root))
@@ -802,16 +819,7 @@ class ZarrCutoutDataset(Dataset):
             shape_values_flat = reader.read_full_small("shape_source_values").astype(np.float32, copy=False)
             shape_classes_flat = reader.read_full_small("shape_source_classes").astype(np.uint8, copy=False)
             shape_ids_flat = reader.read_full_small("shape_source_ids").astype(np.int64, copy=False)
-            shape_weights_flat = (reader.read_full_small("shape_source_weights").astype(np.float32, copy=False)
-                                  if reader.has_array("shape_source_weights")
-                                  else np.ones(len(shape_ids_flat), np.float32))
-            moment_flat=(reader.read_full_small('shape_source_moment_eligible')
-                         if reader.has_array('shape_source_moment_eligible') else None)
-            if moment_flat is not None and (moment_flat.shape != shape_ids_flat.shape or not np.isin(moment_flat,[0,1]).all()):
-                raise ValueError('Invalid source moment eligibility in Zarr store')
-            if (shape_weights_flat.shape != shape_ids_flat.shape
-                    or not np.isfinite(shape_weights_flat).all() or np.any(shape_weights_flat <= 0)):
-                raise ValueError("Invalid source weights in Zarr store")
+            shape_weights_flat, moment_flat = reader.shape_source_aux
             for b in range(int(image.shape[0])):
                 s0, s1 = int(shape_offsets[sample_idx, b]), int(shape_offsets[sample_idx, b + 1])
                 band_shape_source_centers.append(torch.from_numpy(shape_centers_flat[s0:s1]))

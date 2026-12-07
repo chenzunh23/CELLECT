@@ -21,6 +21,7 @@
         <button id="next">Next</button>
         <button id="searchButton">Search</button>
         <button id="detect">Detect</button>
+        <button type="button" data-astro-open>Astro Viewer</button>
         <div class="viewMenu">
           <button id="viewButton">View</button>
           <div id="viewDropdown" class="viewDropdown hidden">
@@ -263,6 +264,21 @@
   <script src="/pages/scale_controls.js"></script>
   <script src="/pages/snr_controls.js"></script>
   <script src="/pages/mask_controls.js"></script>
+  <button type="button" data-astro-open class="astro-menu-entry" id="astroMenuEntry">Astro Viewer</button>
+  <dialog id="astroViewerDialog">
+    <form id="astroViewerForm">
+      <h2>Astro Viewer 固定样本</h2>
+      <div id="astroExperiments"></div>
+      <p><label><input type="checkbox" name="active" value="1"> 加入 CELLECT 当前 checkpoint</label></p>
+      <p><label><input type="checkbox" name="mock" value="1"> 加入有注入源的 mock 图</label></p>
+      <progress id="astroProgress" hidden></progress>
+      <p id="astroStatus" role="status" aria-live="polite"></p>
+      <button type="button" id="astroClose">关闭</button>
+      <button type="button" id="astroLaunch" hidden>查看本次批量评测</button>
+      <button type="submit" class="primary" id="astroContinue">打开对比</button>
+    </form>
+  </dialog>
   <script src="/pages/app.js"></script>
+  <script src="/pages/astro_viewer.js"></script>
 </body>
 </html>

@@ -171,3 +171,36 @@ python zarr_preprocessing/inspect_patch_zarr.py \
 The writer emits standard Zarr v2 metadata and raw uncompressed chunks directly.
 This avoids a deadlock observed with the current `zarr==3.1.6` synchronous API
 in the `cellect` environment during local-store creation.
+
+## 用冷归档直接训练
+
+训练端支持 CELLECT `cellect-cold-zarr-v1` 的单 store `.zarr.zip` 和
+`pack-tree` 分片目录。把原来的 `ROOT`、`HSC_ROOT` 或 `SPACE_ROOT` 换成归档
+目录即可，普通 `.zarr` 仍使用原来的读法。可以让 HSC 与 JWST 各用一种格式；同一
+目录下同名 `.zarr` 和 `.zarr.zip` 会报错，避免同一数据重复采样。现有按 patch/group
+名称选取的 `TRAIN_FILE` / `VAL_FILE` 无需改变；绝对文件路径则不是可移植 selector。
+
+下面是一个**全量**归档的命令模板，先选有足够空间的新输出路径，不要把归档写入源树：
+
+```bash
+archive_python=/home/czh23/miniconda3/envs/cellect/bin/python
+archive_tool=/home/czh23/analysis/2026-11/2026-11-17/zarr_cold_archive/zarr_archive.py
+input_zarr=/path/to/legacy_collection/zarr
+packed_zarr=/path/to/output/packed_collection
+"$archive_python" "$archive_tool" pack-tree "$input_zarr" "$packed_zarr" \
+  --workers 8 --threads 1 --level 4 --resume --log-file "${packed_zarr}.log"
+
+# 保留原实验的训练/验证 selector 和模型配置，换数据根与运行输出。
+ROOT="$packed_zarr" TRAIN_FILE=/path/to/train.txt VAL_FILE=/path/to/val.txt \
+  OUT=/path/to/new_run bash scripts/train_mixed_zarr.sh
+```
+
+只处理源文件的无损字节表示，不重画标签、不丢掉 overlap masks、不改变样本顺序
+或 chunk 边界。运行时需 `numcodecs`（仅归档路径使用），按 worker 以一个 Blosc 线程
+解码，同一阵列的一块解码数据可复用。ZIP 成员读时校验 CRC；接收归档后仍建议使用
+原工具 `verify` 对归档做完整 SHA256 检查。仅支持 `pack` 单 store 和 `pack-tree` 各个
+store 的 v1 归档，不把打包了整个实验目录的单个 ZIP 当作 store，也不是通用 ZipStore。
+
+`pack-tree` 按原相对层级写出 `.zarr.zip`；保留训练 split 等外部配置需另行复制。
+优先用这些分片验证加载/训练，然后再启动 2 TiB 级归档；内存热缓存的原始文件可能
+比压缩版更快，实际收益取决于存储 I/O、worker 数和训练是否已经是 GPU 瓶颈。

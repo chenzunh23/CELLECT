@@ -186,8 +186,11 @@ a{color:#175eae;font-size:20px}small{overflow-wrap:anywhere}li div{margin:8px 0;
         except ValueError:
             self.send_json({'error': 'invalid or excessive request size'}, 413)
             return
+        viewer = match[2].startswith('/astro-viewer/')
         headers = {key: value for key, value in self.headers.items()
                    if key.lower() not in HOP_HEADERS | {'host', 'accept-encoding'}}
+        if viewer and self.headers.get('Host'):
+            headers['Host'] = self.headers['Host']
         headers['Accept-Encoding'] = 'identity'
         body = self.rfile.read(length) if length else None
         conn = http.client.HTTPConnection('127.0.0.1', port, timeout=self.server.request_timeout)
@@ -197,7 +200,9 @@ a{color:#175eae;font-size:20px}small{overflow-wrap:anywhere}li div{margin:8px 0;
             response = conn.getresponse()
             content_type = response.getheader('Content-Type', 'application/octet-stream')
             textual = any(x in content_type for x in ('text/', 'json', 'javascript'))
-            translated = rewrite_urls(response.read(), prefix, static=port == LIVE_SERVER_PORT) if textual and self.command != 'HEAD' else None
+            translated = rewrite_urls(response.read(), prefix, static=port == LIVE_SERVER_PORT) if (
+                textual and self.command != 'HEAD' and not viewer
+            ) else None
             self.send_response(response.status)
             for key, value in response.getheaders():
                 if key.lower() in HOP_HEADERS | {'content-length', 'server', 'date', 'cache-control'}:

@@ -33,16 +33,18 @@ def read_instance_targets(reader, sample, band_pu, image):
     for b in range(bands):
         positive = (ids[b] > 0) & (weights[b] > 0) & valid[b].numpy()
         trusted[b] &= ~torch.from_numpy(positive)
-        source_ids, inverse = np.unique(np.where(positive, ids[b], 0), return_inverse=True)
+        # Ignore the potentially hundreds of thousands of background pixels
+        # before sorting IDs; np.unique still returns sources in ID order.
+        source_ids, inverse = np.unique(ids[b][positive], return_inverse=True)
         # find_objects expects zero for background and small positive integers.
-        labels = inverse.reshape(h, w).astype(np.int32) + 1
-        labels[~positive] = 0
+        labels = np.zeros((h, w), dtype=np.int32)
+        labels[positive] = inverse + 1
         for index, box in enumerate(find_objects(labels), start=1):
             if box is None:
                 continue
             sid = int(source_ids[index - 1])
             y, x = box
-            mask = positive[box] & (ids[b][box] == sid)
+            mask = labels[box] == index
             result[b].append(dict(source_id=sid, x0=x.start, y0=y.start,
                 mask=torch.from_numpy(mask.copy()), weight=float(weights[b][box][mask].mean())))
     if reader.has_array('segmentation_overlap_meta'):

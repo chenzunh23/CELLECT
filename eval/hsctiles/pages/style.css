@@ -551,3 +551,9 @@ img {
 .datasetDialogHeader h2 { margin: 0; font-size: 20px; }
 .datasetChoices { display: grid; gap: 12px; }
 .datasetChoices .datasetCard { width: 100%; }
+
+#astroViewerDialog { padding: 1.5rem; min-width: min(420px, 85vw); color: inherit; background: var(--panel, #fff); border: 1px solid #8d98a4; border-radius: .6rem; }
+#astroViewerDialog::backdrop { background: #1018209c; }
+#astroViewerDialog progress { width: 100%; }
+#astroViewerDialog h2 { margin-top: 0; }
+.astro-menu-entry { margin: 1rem; }

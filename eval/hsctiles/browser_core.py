@@ -978,7 +978,7 @@ class BrowserState:
         self.lupton_q = float(args.lupton_q)
         self.anscombe_clip = bool(args.anscombe_clip)
         self.anscombe_scale = float(args.anscombe_scale)
-        if hasattr(self.access, "read_scaled_frame") and getattr(args, "jwst_input_scaling", "training_parent") == "training_parent":
+        if self.dataset_id in JWST_DATASETS and hasattr(self.access, "read_scaled_frame") and getattr(args, "jwst_input_scaling", "training_parent") == "training_parent":
             self.scaling_mode = "zscore-log-lupton-rgb"
             self.clip_threshold = 5.0
             self.log_a = 1000.0
@@ -1326,7 +1326,9 @@ class BrowserState:
             "scaling_mode": self.scaling_mode,
             "visit": self.visit,
             "note": (
-                f"{dataset_label(self.dataset_id)} frames; HSC image detection uses FITS crops with scaling={self.scaling_mode}."
+                f"{dataset_label(self.dataset_id)} frames; detection uses stored RGB in {self.access.root}."
+                if self.dataset_id == "hsc_image" and self.access.grid_mode == "zarr"
+                else f"{dataset_label(self.dataset_id)} frames; HSC image detection uses FITS crops with scaling={self.scaling_mode}."
                 if self.dataset_id == "hsc_image"
                 else f"{dataset_label(self.dataset_id)} frames; detection scaling={'training parent RGB (4096)' if hasattr(self.access, 'read_scaled_frame') and self.jwst_input_scaling == 'training_parent' else self.scaling_mode}."
             ),
@@ -1662,7 +1664,8 @@ class BrowserState:
         if cached is not None:
             return cached
         reader = getattr(self.access, "read_scaled_frame", None)
-        if callable(reader) and self.jwst_input_scaling == "training_parent":
+        stored = self.dataset_id == "hsc_image" and getattr(self.access, "grid_mode", None) == "zarr"
+        if callable(reader) and (stored or self.dataset_id in JWST_DATASETS and self.jwst_input_scaling == "training_parent"):
             factory = lambda: np.asarray(reader(ref), dtype=np.float32)
         else:
             # Resolve dependencies before acquiring a scaling slot. Raw requests

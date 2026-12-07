@@ -115,3 +115,50 @@ def test_unlabelled_prompts_do_not_dilute_calibration_and_legacy_threshold_is_un
     many = run(model2, prompts(3, [row, None, None]), valid, mask_pred_iou_thresh=.99)
     torch.testing.assert_close(one['pred_iou'], many['pred_iou'])
     assert one['pred_iou'] > 0
+
+
+def test_early_pred_iou_matches_exhaustive_losses_and_gradients_for_same_winners():
+    # Include a labelled instance, an unlabelled/catalog geometry target,
+    # missing coverage, non-zero weights for all mask terms, and native moments.
+    generator = torch.Generator().manual_seed(32)
+    logits = torch.randn(2, 3, 4, 4, generator=generator)
+    row = dict(x0=1, y0=2, mask=torch.ones(2, 3, dtype=torch.bool), weight=.25)
+    p = prompts(2, [row, None])
+    p['centers'] = torch.tensor([[2., 3.], [4., 5.]])
+    p['target_shapes'] = torch.tensor([[2., 1., 0.], [2., 1., .2]])
+    p['source_ids'] = torch.tensor([10, -1])
+    valid = torch.ones(1, 1, 8, 8, dtype=torch.bool)
+    valid[..., 0, 0] = False
+    batch = dict(band_valid_mask=valid, band_names=[['HSC-I']],
+                 band_trusted_background=torch.ones_like(valid),
+                 band_shape_source_ids=[[torch.tensor([10, 20])]],
+                 band_shape_source_centers=[[p['centers'].clone()]],
+                 band_shape_source_values=[[p['target_shapes'].clone()]],
+                 band_shape_source_classes=[[torch.ones(2, dtype=torch.long)]],
+                 band_shape_source_moment_eligible=[[torch.ones(2, dtype=torch.bool)]])
+    settings = dict(mask_dice=1.1, mask_bce=.9, mask_centroid=.12, mask_moment=.3,
+                    mask_min_area=.27, mask_max_area=.37, mask_max_area_ratio=.25,
+                    mask_outside=.4, mask_stability=.28, mask_area_ratio_lower=.25,
+                    mask_area_ratio_upper=2., mask_pred_iou=.2)
+
+    def evaluate(model, mode):
+        return _sam_mask_loss_for_prompts(model,
+            dict(confidence=torch.zeros(1, 1, 1, 8, 8), image_embeddings=torch.zeros(1)), p,
+            weights=weights(**settings, mask_selection=mode), image_hw=(8, 8),
+            ellipse_sigma=1., batch=batch, return_selection=True)
+
+    initial = evaluate(CandidateModel(logits, torch.zeros(2, 3)), 'loss')
+    winners = initial['selected_indices']
+    assert (winners > 0).any(), 'exercise selection of a non-first candidate'
+    scores = torch.zeros(2, 3).scatter_(1, winners[:, None], .8)
+    exhaustive = CandidateModel(logits, scores)
+    optimized = CandidateModel(logits, scores)
+    ref, got = evaluate(exhaustive, 'loss'), evaluate(optimized, 'pred_iou')
+    for key in ref:
+        torch.testing.assert_close(got[key], ref[key], rtol=2e-6, atol=2e-7, msg=key)
+    ref['total'].backward()
+    got['total'].backward()
+    torch.testing.assert_close(optimized.logits.grad, exhaustive.logits.grad, rtol=2e-6, atol=2e-8)
+    torch.testing.assert_close(optimized.scores.grad, exhaustive.scores.grad, rtol=0, atol=0)
+    assert optimized.logits.grad.abs().sum() > 0
+    assert optimized.scores.grad[0].abs().sum() > 0

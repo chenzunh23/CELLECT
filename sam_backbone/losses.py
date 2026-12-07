@@ -259,8 +259,9 @@ def _build_gt_prompt_tensors(
             centers = band_centers[b][band].to(device=device, dtype=torch.float32)
             if centers.numel() == 0:
                 continue
-            ids = batch.get("band_ids")
-            ids = ids[b][band].to(device=device) if ids is not None else torch.full((len(centers),), -1, device=device)
+            band_ids = batch.get("band_ids")
+            input_ids = band_ids[b][band] if band_ids is not None else None
+            ids = input_ids.to(device=device) if input_ids is not None else torch.full((len(centers),), -1, device=device)
             keep_count = _prompt_sample_limit(centers.shape[0], int(max_gt_per_sample), float(sample_fraction))
             chosen = _random_subset_rows(torch.arange(len(centers), device=device), keep_count)
             centers, ids = centers[chosen], ids[chosen]
@@ -271,11 +272,16 @@ def _build_gt_prompt_tensors(
             # Dense shape pixels can belong to a different overlapping source.
             if "band_shape_source_ids" in batch:
                 shape_ids = batch["band_shape_source_ids"][b][band].tolist()
-                by_id = {int(sid): j for j, sid in enumerate(shape_ids)}
-                values = batch["band_shape_source_values"][b][band].to(device=device)
-                for j, sid in enumerate(ids.tolist()):
-                    if int(sid) in by_id:
-                        shapes[j] = values[by_id[int(sid)]]
+                if shape_ids:
+                    by_id = {int(sid): j for j, sid in enumerate(shape_ids)}
+                    # Map catalog IDs on the input (normally CPU) before
+                    # sampling with the existing device RNG. One gather replaces
+                    # a D2H list conversion and individual source assignments.
+                    source_ids = input_ids.tolist() if input_ids is not None else [-1] * len(band_centers[b][band])
+                    rows = torch.tensor([by_id.get(int(sid), -1) for sid in source_ids],
+                                        device=device, dtype=torch.long)[chosen]
+                    values = batch["band_shape_source_values"][b][band].to(device=device, dtype=shapes.dtype)
+                    shapes = torch.where(rows[:, None] >= 0, values[rows.clamp_min(0)], shapes)
             center_only = _sample_hw_nearest(band_center_only[b, band], centers).to(dtype=torch.float32)
             weights = torch.where(
                 center_only > 0,
@@ -449,15 +455,30 @@ def _sam_mask_loss_for_prompts(
     )
     if masks.numel() == 0:
         return _zero_mask_losses(outputs["confidence"])
-    n, _k, mh, mw = masks.shape
-    logits = masks.float()
-    iou_predictions = iou_predictions.to(device=logits.device, dtype=logits.dtype)
+    n, decoded_k, mh, mw = masks.shape
+    iou_predictions = iou_predictions.to(device=masks.device, dtype=torch.float32)
     if iou_predictions.ndim != 2 or iou_predictions.shape[0] != n:
         raise ValueError(f"SAM iou predictions must have shape [N, K], got {tuple(iou_predictions.shape)}")
-    if iou_predictions.shape[1] != logits.shape[1]:
+    if iou_predictions.shape[1] != decoded_k:
         raise ValueError(
-            f"SAM iou predictions and masks disagree: iou={tuple(iou_predictions.shape)} masks={tuple(logits.shape)}"
+            f"SAM iou predictions and masks disagree: iou={tuple(iou_predictions.shape)} masks={tuple(masks.shape)}"
         )
+
+    selection = str(getattr(weights, "mask_selection", "pred_iou")).lower()
+    if selection == "pred_iou":
+        # The winner is independent of mask losses. Work on only that mask,
+        # but retain ALL candidates for detached GT-IoU calibration below.
+        early_best = iou_predictions.detach().argmax(dim=1)
+        if decoded_k > 1:
+            row = torch.arange(n, device=masks.device)
+            logits = masks[row, early_best][:, None].float()
+        else:
+            logits = masks.float()
+    elif selection == "loss":
+        early_best = None
+        logits = masks.float()
+    else:
+        raise ValueError(f"Unknown mask_selection={selection!r}; expected 'pred_iou' or 'loss'.")
 
     weight_dice = float(getattr(weights, "mask_dice")) > 0.0
     weight_bce = float(getattr(weights, "mask_bce")) > 0.0
@@ -477,13 +498,16 @@ def _sam_mask_loss_for_prompts(
         f"{timing_prefix}.prob",
         t_phase,
         prompts=float(n),
-        multimask=float(int(logits.shape[1])),
+        multimask=float(decoded_k),
+        loss_candidates=float(logits.shape[1]),
         mask_h=float(mh),
         mask_w=float(mw),
     )
     prompt_weights = prompts["weights"].to(dtype=logits.dtype).clamp_min(0.0)
     valid_prompt = prompt_weights > 0
-    zero = logits.sum() * 0.0
+    # Preserve the original zero anchor to every output candidate (and still
+    # surface non-finite masks), without materializing an FP32 copy of all.
+    zero = masks.sum(dtype=torch.float32) * 0.0
     positive, negative, valid, instance_quality, labelled = partial_targets(
         prompts, batch, image_hw=image_hw, mask_hw=(mh, mw), device=logits.device)
     t_phase = _mark_mask_timing(debug_timing,f'{timing_prefix}.partial_targets',t_phase)
@@ -603,8 +627,6 @@ def _sam_mask_loss_for_prompts(
         centroid = logits.new_zeros((n, int(logits.shape[1])))
     t_phase = _mark_mask_timing(debug_timing, f"{timing_prefix}.centroid", t_phase, enabled=float(weight_centroid))
 
-    selection = str(getattr(weights, 'mask_selection', 'pred_iou')).lower()
-    early_best = torch.argmax(iou_predictions.detach(),dim=1) if selection == 'pred_iou' else None
     if weight_moment:
         prepared_moments=prepare_moment_targets(moment_targets,image_hw=image_hw,valid=valid,
             labelled=labelled,prompts=prompts,batch=batch)
@@ -619,20 +641,11 @@ def _sam_mask_loss_for_prompts(
                                else prepared_moments[1])[0]
         predicted_e=logits[...,0,0,None].expand(-1,-1,2)*0.
         if len(candidates):
-            if early_best is not None:
-                # The winner depends ONLY on detached predicted IoU. Other
-                # candidates never contribute moment loss or gradients.
-                chosen=early_best[candidates]
-                e=native_ellipticity(logits[candidates,chosen][:,None],native_valid,image_hw,
-                                     coverage_indices=coverage_indices[candidates])
-                predicted_e=predicted_e.index_put((candidates,chosen),e[:,0])
-            else:
-                # loss-based selection still needs every candidate's moments.
-                predicted_e=predicted_e.index_copy(0,candidates,
-                    native_ellipticity(logits[candidates],native_valid,image_hw,
-                                      coverage_indices=coverage_indices[candidates]))
+            predicted_e=predicted_e.index_copy(0,candidates,
+                native_ellipticity(logits[candidates],native_valid,image_hw,
+                                  coverage_indices=coverage_indices[candidates]))
         t_phase = _mark_mask_timing(debug_timing,f'{timing_prefix}.moment_native',t_phase,
-                                   prompts=float(len(candidates)),candidates=1. if early_best is not None else float(_k))
+                                   prompts=float(len(candidates)),candidates=float(logits.shape[1]))
         moments,moment_active=moment_loss(prob,moment_targets,image_hw=image_hw,valid=valid,
             labelled=labelled,prompts=prompts,batch=batch,prediction_e=predicted_e,prepared=prepared_moments)
     else:
@@ -654,7 +667,7 @@ def _sam_mask_loss_for_prompts(
 
     target_ious = None
     if weight_pred_iou:
-        target_ious = mask_iou_targets(logits, prompts, labelled & valid_prompt,
+        target_ious = mask_iou_targets(masks, prompts, labelled & valid_prompt,
             image_hw=image_hw, batch=batch)
         # Calibrate all candidates, including those not selected for mask loss.
         # Unlabelled prompts never train the quality head toward an arbitrary
@@ -672,11 +685,10 @@ def _sam_mask_loss_for_prompts(
         stability_loss = logits.new_zeros((n, int(logits.shape[1])))
     t_phase = _mark_mask_timing(debug_timing, f"{timing_prefix}.quality_losses", t_phase)
 
-    selection = str(getattr(weights, "mask_selection", "pred_iou")).lower()
     supervision_scale = float(getattr(weights, 'mask_supervision_weight', 0.2))
     if selection == "pred_iou":
         best = early_best
-    elif selection == "loss":
+    else:
         target_factor = supervision_scale * instance_quality[:, None]
         selection_score = (
             (float(getattr(weights, "mask_dice")) * dice * target_factor * labelled[:, None] if weight_dice else 0.0)
@@ -689,21 +701,26 @@ def _sam_mask_loss_for_prompts(
             + (float(getattr(weights, "mask_stability", 0.1)) * stability_loss if weight_stability else 0.0)
         )
         best = torch.argmin(selection_score.detach(), dim=1)
-    else:
-        raise ValueError(f"Unknown mask_selection={selection!r}; expected 'pred_iou' or 'loss'.")
     t_phase = _mark_mask_timing(debug_timing, f"{timing_prefix}.selection", t_phase, mode=float(selection == "loss"))
 
-    row = torch.arange(n, device=logits.device)
+    if selection == 'pred_iou':
+        def chosen(values: Tensor) -> Tensor:
+            return values[:, 0]
+    else:
+        row = torch.arange(n, device=logits.device)
+        def chosen(values: Tensor) -> Tensor:
+            return values[row, best]
+
     selected = {
-        "dice": dice[row, best],
-        "bce": bce[row, best],
-        "centroid": centroid[row, best],
-        "moment": moments[row,best],
-        "outside": outside[row, best],
-        "area": area_loss[row, best],
-        "max_area": max_area_loss[row, best],
+        "dice": chosen(dice),
+        "bce": chosen(bce),
+        "centroid": chosen(centroid),
+        "moment": chosen(moments),
+        "outside": chosen(outside),
+        "area": chosen(area_loss),
+        "max_area": chosen(max_area_loss),
         "pred_iou": pred_iou_loss.mean(dim=1),
-        "stability": stability_loss[row, best],
+        "stability": chosen(stability_loss),
     }
 
     geom_weights = prompt_weights * valid_prompt.to(dtype=prompt_weights.dtype)
@@ -739,7 +756,7 @@ def _sam_mask_loss_for_prompts(
         + (float(getattr(weights, "mask_stability", 0.1)) * out["stability"] if weight_stability else zero)
     )
     out["total"] = total
-    out["prompts"] = logits.new_tensor(float(valid_prompt.sum().detach().item()))
+    out["prompts"] = valid_prompt.sum().to(dtype=logits.dtype)
     kinds = prompts.get('source_kind', torch.zeros(n, device=logits.device, dtype=torch.long))
     out['gt_prompts'] = ((kinds != 1) & valid_prompt).sum().to(logits.dtype)
     out['pred_prompts'] = ((kinds == 1) & valid_prompt).sum().to(logits.dtype)
@@ -766,7 +783,8 @@ def _sam_mask_loss_for_prompts(
             out['candidate_true_ious'] = target_ious
             out['candidate_pred_ious'] = iou_predictions.detach()
             out['iou_labelled'] = labelled & valid_prompt
-    _mark_mask_timing(debug_timing, f"{timing_prefix}.reduce", t_phase, valid_prompts=float(valid_prompt.sum().detach().item()))
+    if debug_timing is not None:
+        _mark_mask_timing(debug_timing, f"{timing_prefix}.reduce", t_phase, valid_prompts=float(out["prompts"]))
     return out
 
 

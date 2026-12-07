@@ -15,6 +15,7 @@ from typing import Any
 import numpy as np
 
 from astro_train_zarr_data import PatchZarrReader
+from eval.hsctiles.browser_zarr import hsc_stores, image_level_root, read_rgb
 
 from eval.eval_utils import crop_or_pad, crop_origin_for_image, read_fits_image, ltv_image_origin
 
@@ -150,34 +151,19 @@ class HscImageAccess:
                     self._index = index
             return self._index
         index: dict[tuple[str, str, str, str], _Store] = {}
-        candidates = [self.root / "image_level", self.root / "hsc" / "image_level", self.root]
-        base = next((p for p in candidates if any((p / s).is_dir() for s in (*SOURCE_ORDER, "half_coadd"))), None)
-        if base is None:
+        base = image_level_root(self.root, "hsc")
+        if not any((base / s).is_dir() for s in (*SOURCE_ORDER, "half_coadd")):
             legacy = self.root / self.tract / 'coadd'
             if legacy.is_dir():
                 raise ValueError('Legacy multi-band patch Zarr is not an image-level band store. '
                     'Use --hsc-grid-mode fits to read FITS without Zarr, or select a newer image-level Zarr root.')
             self._index = index
             return index
-        for path in base.glob("*/*/*.zarr"):
-            rel = path.relative_to(base).parts
-            if len(rel) != 3:
-                continue
-            source, band, filename = rel
+        for source, band, patch, group, path in hsc_stores(base):
             source = "coadd" if source == "half_coadd" else source
             if source not in self.sources:
                 continue
-            stem = Path(filename).stem
-            patch = stem.split("__", 1)[0]
-            group = ""
-            if "__" in stem:
-                group = _group_label(stem.split("__", 1)[1])
-            try:
-                attrs = PatchZarrReader(path).attrs
-                group = _group_label(attrs.get("group") or group) if source != "coadd" else ""
-                patch = str(attrs.get("patch") or patch)
-            except Exception:
-                pass
+            group = _group_label(group) if source != "coadd" else ""
             index[(source, band, patch, group)] = _Store(source, band, patch, group, path)
         self._index = index
         return index
@@ -583,6 +569,11 @@ class HscImageAccess:
         if arr.ndim == 3:
             return np.asarray(arr[0], dtype=np.float32)
         return np.asarray(arr, dtype=np.float32)
+
+    def read_scaled_frame(self, ref: FrameRef) -> np.ndarray:
+        store = _Store("", ref.band, ref.patch, "", Path(ref.pack_path))
+        with self._scan_lock:
+            return read_rgb(self._reader(store), int(ref.frame_index))
 
     def read_frame(self, ref: FrameRef) -> np.ndarray:
         if self.grid_mode == "fits":

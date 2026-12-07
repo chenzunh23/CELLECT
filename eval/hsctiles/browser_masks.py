@@ -15,7 +15,8 @@ MASK_ALPHA = 0.30
 
 
 def decode_masks(model, outputs, rows, *, device, amp='none', width=512, height=512,
-                 chunk_size=32, threshold=0., box_scale=1., valid_mask=None, selection='pred_iou'):
+                 chunk_size=32, threshold=0., box_scale=1., valid_mask=None, selection='pred_iou',
+                 retain_candidates=False):
     if selection not in ('pred_iou', 'geometry'):
         raise ValueError(f'Unknown mask selection: {selection}')
     if not hasattr(model, 'forward_sam_masks'):
@@ -40,6 +41,7 @@ def decode_masks(model, outputs, rows, *, device, amp='none', width=512, height=
     valid = torch.ones((height,width),device=device) if valid_mask is None else torch.as_tensor(valid_mask,device=device).float()
     packed, bounds, row_indices, selected_tokens, candidate_areas, candidate_scores = [], [], [], [], [], []
     selected_scores, stability_scores, selected_areas = [], [], []
+    candidate_packed, candidate_bounds, candidate_indices, candidate_stability = [], [], [], []
     chunk_size = max(1, int(chunk_size))
     for start in range(0, len(rows), chunk_size):
         chunk = rows[start:start+chunk_size]
@@ -85,6 +87,19 @@ def decode_masks(model, outputs, rows, *, device, amp='none', width=512, height=
             selected_areas.extend(masks.sum((-1,-2)).cpu().tolist())
             selected_tokens.extend((best+(1 if multimask else 0)).cpu().tolist())
             candidate_areas.extend(all_masks.sum((-1,-2)).cpu().tolist())
+            if retain_candidates:
+                inside = ((full > threshold + 1.) & valid.bool()).sum((-1, -2))
+                outside = ((full > threshold - 1.) & valid.bool()).sum((-1, -2))
+                candidate_stability.extend((inside.float() / outside.clamp_min(1)).cpu().tolist())
+                for i, alternatives in enumerate(all_masks.cpu().numpy()):
+                    for token, candidate in enumerate(alternatives):
+                        ys, xs = np.nonzero(candidate)
+                        if not len(xs):
+                            continue
+                        x0, y0, x1, y1 = xs.min(), ys.min(), xs.max(), ys.max()
+                        candidate_packed.append(np.packbits(candidate[y0:y1+1, x0:x1+1].reshape(-1)))
+                        candidate_bounds.append((x0, y0, x1, y1))
+                        candidate_indices.append((start+i, token))
         batch = masks[:, :height, :width].cpu().numpy()
         for i, mask in enumerate(batch):
             ys, xs = np.nonzero(mask)
@@ -95,7 +110,7 @@ def decode_masks(model, outputs, rows, *, device, amp='none', width=512, height=
             bounds.append((x0,y0,x1,y1))
             row_indices.append(start+i)
     offsets = np.r_[0, np.cumsum([len(p) for p in packed])].astype(np.int64)
-    return dict(packed=np.concatenate(packed) if packed else np.empty(0,np.uint8), offsets=offsets,
+    result = dict(packed=np.concatenate(packed) if packed else np.empty(0,np.uint8), offsets=offsets,
                 bounds=np.asarray(bounds, dtype=np.int32).reshape(-1,4),
                 row_indices=np.asarray(row_indices, dtype=np.int32), height=height, width=width,
                 selected_tokens=np.asarray(selected_tokens,dtype=np.int32),
@@ -106,6 +121,19 @@ def decode_masks(model, outputs, rows, *, device, amp='none', width=512, height=
                 selected_area=np.asarray(selected_areas,dtype=np.int64),
                 stability_offset=1.,
                 selection=selection,box_scale=box_scale)
+    if retain_candidates:
+        count = 3 if multimask else 1
+        result.update(
+            candidate_packed=np.concatenate(candidate_packed) if candidate_packed else np.empty(0, np.uint8),
+            candidate_offsets=np.r_[0, np.cumsum([len(p) for p in candidate_packed])].astype(np.int64),
+            candidate_bounds=np.asarray(candidate_bounds, dtype=np.int32).reshape(-1, 4),
+            candidate_indices=np.asarray(candidate_indices, dtype=np.int32).reshape(-1, 2),
+            candidate_stability=np.asarray(candidate_stability, dtype=np.float32).reshape(-1, count),
+            candidate_pred_iou=result["candidate_pred_iou"].reshape(-1, count),
+            candidate_areas=result["candidate_areas"].reshape(-1, count),
+            selected_candidates=result["selected_tokens"] - int(multimask),
+        )
+    return result
 
 
 def overlay_masks(display_rgb, masks, selected_indices=None):

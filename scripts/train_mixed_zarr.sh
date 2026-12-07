@@ -66,6 +66,7 @@ common=(--mode "$MODE" --data-format zarr --root "$ROOT" --bands all --checkpoin
   --freeze-proposal-after-epochs -1
   --confidence-loss-mode ce_hard --confidence-loss-weight "${CONFIDENCE_LOSS_WEIGHT:-1}" --confidence-pos-weight 32
   --confidence-ce-weights 1 4 8 16 32
+  --confidence-cumulative-weight "${CONFIDENCE_CUMULATIVE_WEIGHT:-0}"
   --confidence-score ordinal_expectation --confidence-threshold 2
   --no-use-ordinal-expectation --no-debug-ordinal-expectation
   --nms-radius 1 --center-refinement integer --center-refinement-radius 1

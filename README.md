@@ -324,6 +324,8 @@ Key training concepts:
 --dataset-sources              Select coadd/denoised/noisy trees.
 --confidence-loss-mode         ordinal_legacy or ce_hard.
 --confidence-ce-weights        Class weights for ce_hard level 0..4.
+--confidence-cumulative-weight
+                              Add cumulative ordinal BCE to ce_hard (default 0).
 --shape-loss-mode              source_center (per-source core) or dense_pixel.
 --shape-center-size            Odd source-core size, normally 3 or 5.
 --shape-geometry-loss          legacy_area_ratio or matrix-free log_spd.
@@ -339,6 +341,18 @@ Key training concepts:
 
 When `--confidence-loss-mode ce_hard` is used, `--confidence-pos-weight` no
 longer affects the confidence loss.  It is only used by `ordinal_legacy`.
+
+For an ordinal SAM experiment, set `CONFIDENCE_CUMULATIVE_WEIGHT=0.25` when
+launching `scripts/train_mixed_zarr.sh`, or pass
+`--confidence-loss-mode ce_hard --confidence-cumulative-weight 0.25` directly.
+The confidence objective is CE + 0.25 × cumulative BCE. The cumulative term
+averages the four events `label >= i` (i = 1, …, 4) using the tail probabilities
+of the same five-class softmax. It uses the same valid pixels, Zarr confidence
+weights, GT class weights, and denominator as CE. No label or inference
+change is needed. When enabled, `confidence_ce` and `confidence_cumulative`
+are logged separately (before the outer confidence weight and their mixing).
+Use 0 for the unchanged baseline. A full `--resume` must preserve this weight;
+use `--checkpoint` for a new experiment starting from saved model weights.
 
 For DDP:
 

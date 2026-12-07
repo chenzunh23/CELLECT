@@ -174,7 +174,7 @@ def _record_group_name(rec: CutoutRecord) -> str:
         return str(match.group(1))
     for uri in getattr(rec, "image_paths", ()) or ():
         text = str(uri)
-        match = re.search(r"__(group_\d+|\d+|half)\.zarr(?:#|$)", text)
+        match = re.search(r"__(group_\d+|\d+|half)\.zarr(?:\.zip)?(?:#|$)", text)
         if match:
             group = match.group(1)
             return f"group_{int(group):02d}" if group.isdigit() else group

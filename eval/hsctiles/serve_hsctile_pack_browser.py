@@ -45,6 +45,7 @@ from eval.datasets import (
 )
 from eval.datasets.jwst_fields import CosmosAccess, AbellAccess, DEFAULT_COSMOS_ROOT, DEFAULT_ABELL_PLAN, JWST_DATASETS
 from eval.datasets.base import patch_sort_key
+from eval.hsctiles.browser_astro_viewer import AstroViewerBridge, DEFAULT_BUNDLE, PRESETS, PREFIX
 from eval.hsctiles.browser_core import (
     ASSETS_DIR,
     BrowserState,
@@ -122,7 +123,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         try:
-            if parsed.path == "/":
+            if parsed.path.startswith(PREFIX):
+                return self.server.astro_viewer.serve(self)
+            if parsed.path == "/api/astro_viewer":
+                state = self.server.browser_state
+                self._send_json({"experiments": PRESETS, "launch": self.server.astro_viewer.launch_progress(),
+                    "active": state is not None and state.dataset_id in
+                    {"hsc_image", "hsc_raw", "jwst_abell", "jwst_cosmos", "jwst"}})
+            elif parsed.path == "/api/astro_viewer_status":
+                job = parse_qs(parsed.query).get("job", [""])[0]
+                payload = self.server.astro_viewer.status(job)
+                state = self.server.browser_state
+                if payload.get("url") and state is not None and state.dataset_id in {"jwst_abell", "jwst_cosmos", "hsc_image", "hsc_raw"}:
+                    payload["selection"] = {"dataset": state.dataset_id, "patch": state.patch}
+                self._send_json(payload)
+            elif parsed.path == "/":
                 body = load_html()
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -295,8 +310,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         try:
+            if parsed.path.startswith(PREFIX):
+                return self.server.astro_viewer.serve(self)
             payload = self._read_json()
-            if parsed.path == "/api/start":
+            if parsed.path == "/api/astro_viewer":
+                self._send_json(self.server.astro_viewer.start(payload, self.server.browser_state), HTTPStatus.ACCEPTED)
+            elif parsed.path == "/api/start":
                 state = self.server.start_browser(payload)  # type: ignore[attr-defined]
                 self._send_json(state.state_payload())
             elif parsed.path == "/api/set_patch":
@@ -353,6 +372,7 @@ class Server(ThreadingHTTPServer):
         _configure_threaded_warnings()
         super().__init__(addr, Handler)
         self.args = args
+        self.astro_viewer = AstroViewerBridge(getattr(args, "astro_viewer_bundle", DEFAULT_BUNDLE))
         self.browser_state: BrowserState | None = None
         self._session_lock = threading.Lock()
         self._export_active = False
@@ -699,6 +719,7 @@ def main() -> None:
     parser.add_argument("--dataset", choices=("hsc_raw", "sitian", "hsc_image", "ztf", "jwst", "jwst_cosmos", "jwst_abell"), default="hsc_raw")
     parser.add_argument("--root", "--data-root", dest="root", type=Path, default=DEFAULT_ROOT)
     parser.add_argument("--hsc-image-root", type=Path, default=DEFAULT_HSC_IMAGE_ROOT)
+    parser.add_argument("--astro-viewer-bundle", type=Path, default=DEFAULT_BUNDLE)
     parser.add_argument("--hsc-coadd-profile", choices=("half", "official", "custom"), default="half")
     parser.add_argument("--hsc-sources", nargs="+", choices=("coadd", "noisy", "denoised"), default=None,
                         help="Restrict HSC variants, e.g. --hsc-sources coadd. Coadd pixels come from --hsc-coadd-profile.")

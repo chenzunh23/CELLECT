@@ -49,41 +49,84 @@ def combine_prompts(mandatory, gt, pred, *, pred_ratio, max_gt=128, max_pred=128
     if not sets:
         return None
     anchor = sets[0][1]['centers']
-    selected = []
-    flats = sorted(set(int(i) for _, p in sets for i in p['batch_indices'].tolist()))
-    for flat in flats:
-        labelled = [] if mandatory is None else torch.where(mandatory['batch_indices'] == flat)[0].tolist()
-        selected.extend((2, mandatory, j) for j in labelled)
-        protected_ids = set() if mandatory is None else set(mandatory['source_ids'][labelled].tolist())
-        protected_centers = None if not labelled else mandatory['centers'][labelled]
-        pools = {}
+    # Transfer discrete metadata in one packed operation, preserving int64
+    # source IDs. Reading individual CUDA scalars synchronizes once per prompt.
+    offsets, sizes, groups = {}, {}, {}
+    index_parts, source_parts = [], []
+    count = 0
+    for kind, p in sets:
+        indices = p['batch_indices'].to(dtype=torch.long)
+        offsets[kind], sizes[kind], groups[kind] = count, len(indices), {}
+        count += len(indices)
+        index_parts.append(indices)
+        source_parts.append(p['source_ids'].to(dtype=torch.long) if 'source_ids' in p else
+                            torch.full_like(indices, -1))
+    source_ids = torch.cat(source_parts)
+    metadata = torch.stack((torch.cat(index_parts), source_ids), dim=1).cpu().tolist()
+    for kind, p in sets:
+        start = offsets[kind]
+        for j, (flat, _) in enumerate(metadata[start:start + sizes[kind]]):
+            groups[kind].setdefault(flat, []).append(j)
+
+    selected, kinds, instances = [], [], []
+    for flat in sorted({key for group in groups.values() for key in group}):
+        labelled = groups.get(2, {}).get(flat, [])
+        protected_ids = set()
+        protected_centers = None
+        if labelled:
+            ix = torch.tensor(labelled, device=anchor.device, dtype=torch.long)
+            selected.append((2, ix))
+            kinds.extend([2] * len(labelled))
+            instances.extend(mandatory['instance_masks'][j] for j in labelled)
+            protected_ids = {metadata[offsets[2] + j][1] for j in labelled}
+            protected_centers = mandatory['centers'].index_select(0, ix)
+        pools = {0: None, 1: None}
         for kind, p in [(0, gt), (1, pred)]:
             if p is None:
-                pools[kind] = []; continue
-            ix = torch.where(p['batch_indices'] == flat)[0]
-            if kind == 0 and 'source_ids' in p:
-                ix = ix[torch.tensor([int(s) not in protected_ids for s in p['source_ids'][ix].tolist()], device=ix.device, dtype=torch.bool)]
+                continue
+            rows = groups[kind].get(flat, [])
+            if kind == 0 and protected_ids and 'source_ids' in p:
+                rows = [j for j in rows if metadata[offsets[kind] + j][1] not in protected_ids]
+            ix = torch.tensor(rows, device=anchor.device, dtype=torch.long)
             if kind == 1 and protected_centers is not None and len(ix):
                 # Keep distinct nearby children; remove only coincident predicted prompts.
                 ix = ix[torch.cdist(p['centers'][ix], protected_centers).min(dim=1).values > 1.0]
-            pools[kind] = ix[torch.randperm(len(ix), device=ix.device)].tolist()
+            # Keep the same pool order, randperm calls and quotas as before.
+            pools[kind] = ix[torch.randperm(len(ix), device=ix.device)]
+        n_gt = 0 if pools[0] is None else len(pools[0])
+        n_pred = 0 if pools[1] is None else len(pools[1])
         cap = (max_gt if pred_ratio <= 0 else max_pred if pred_ratio >= 1
                else round((1-pred_ratio)*max_gt + pred_ratio*max_pred))
         if (max_gt <= 0 and pred_ratio < 1) or (max_pred <= 0 and pred_ratio > 0):
-            cap = len(labelled) + len(pools[0]) + len(pools[1])
+            cap = len(labelled) + n_gt + n_pred
         remaining = max(0, cap-len(labelled))
         want_pred = round(remaining*pred_ratio)
-        npred, ngt = min(want_pred, len(pools[1])), min(remaining-want_pred, len(pools[0]))
-        selected.extend((0, gt, j) for j in pools[0][:ngt])
-        selected.extend((1, pred, j) for j in pools[1][:npred])
+        npred, ngt = min(want_pred, n_pred), min(remaining-want_pred, n_gt)
+        for kind, amount in ((0, ngt), (1, npred)):
+            if amount:
+                selected.append((kind, pools[kind][:amount]))
+                kinds.extend([kind] * amount)
+                instances.extend([None] * amount)
     if not selected:
         return None
+    # Unselected pools must not promote a selected field's dtype or attach an
+    # otherwise unused predicted output to the autograd graph.
+    used_kinds = {kind for kind, _ in selected}
+    used_sets = [(kind, p) for kind, p in sets if kind in used_kinds]
+    packed_offsets, count = {}, 0
+    for kind, _ in used_sets:
+        packed_offsets[kind] = count
+        count += sizes[kind]
+    gather = torch.cat([ix + packed_offsets[kind] for kind, ix in selected])
     keys = ('batch_indices', 'centers', 'prompt_shapes', 'target_shapes', 'weights', 'mask_target_weights')
-    result = {k: torch.stack([p[k][j] for _, p, j in selected]) for k in keys}
-    result['source_kind'] = torch.tensor([kind for kind, _, _ in selected], device=anchor.device)
-    result['source_ids'] = torch.tensor([int(p['source_ids'][j]) if 'source_ids' in p else -1
-                                        for kind,p,j in selected],device=anchor.device,dtype=torch.long)
-    result['instance_masks'] = [p['instance_masks'][j] if kind == 2 else None for kind, p, j in selected]
+    # A single gather per field also avoids building one SelectBackward node
+    # per predicted prompt, while retaining gradients to its shape and center.
+    result = {key: (used_sets[0][1][key] if len(used_sets) == 1 else
+                    torch.cat([p[key] for _, p in used_sets])).index_select(0, gather) for key in keys}
+    result['source_kind'] = torch.tensor(kinds, device=anchor.device)
+    id_gather = gather if len(used_sets) == len(sets) else torch.cat([ix + offsets[kind] for kind, ix in selected])
+    result['source_ids'] = source_ids.index_select(0, id_gather)
+    result['instance_masks'] = instances
     return result
 
 

@@ -1,5 +1,7 @@
 """ID-aligned, scale-free mask moments; no runtime bright-source lookup."""
+import os
 import warnings
+import numpy as np
 import torch
 import torch.nn.functional as F
 from preprocessing.utils.mask_moments import JWST_POLICY
@@ -122,12 +124,37 @@ def probability_ellipticity(prob, image_hw):
     return torch.stack(((xx-yy)/trace,2*xy/trace),-1)
 
 
-def native_ellipticity(logits, coverage, image_hw, *, chunk_size=64, coverage_indices=None):
+def native_ellipticity(logits, coverage, image_hw, *, chunk_size=64, coverage_indices=None,
+                       use_fused=True):
     """Match inference resize-before-sigmoid, without retaining full-size masks.
 
-    Checkpoint only the new moment branch. This recomputes inexpensive image
-    interpolation during backward instead of retaining N*K*H*W probabilities.
+    The H100 fixed-size single-candidate path uses a streaming reduction.
+    The portable fallback checkpoints the native interpolation instead of
+    retaining N*K*H*W probabilities.
     """
+    if len(logits)==0:
+        return logits.new_empty((*logits.shape[:2],2),dtype=torch.float32)
+    if (use_fused and os.environ.get("CELLECT_FUSED_NATIVE_MOMENT", "1") != "0"
+            and logits.is_cuda and torch.version.hip is None
+            and tuple(logits.shape[1:]) == (1, 128, 128)
+            and tuple(image_hw) == (512, 512)
+            and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            and coverage.device == logits.device and coverage.dtype == torch.bool
+            and coverage.ndim == 3 and tuple(coverage.shape[-2:]) == (512, 512)
+            and (coverage_indices is None and len(coverage) == len(logits)
+                 or coverage_indices is not None and coverage_indices.device == logits.device
+                 and coverage_indices.dtype in (torch.int32, torch.int64)
+                 and coverage_indices.shape == (len(logits),))
+            and len(logits) <= 65535
+            and not torch.are_deterministic_algorithms_enabled()
+            and torch.cuda.get_device_capability(logits.device)[0] == 9):
+        try:
+            from .native_moment_triton import fused_native_ellipticity
+        except ModuleNotFoundError as error:
+            if error.name != "triton":
+                raise
+        else:
+            return fused_native_ellipticity(logits, coverage, coverage_indices)
     from torch.utils.checkpoint import checkpoint
     def evaluate(work,observed,indices):
         if indices is not None:
@@ -135,8 +162,6 @@ def native_ellipticity(logits, coverage, image_hw, *, chunk_size=64, coverage_in
         if tuple(work.shape[-2:])!=tuple(image_hw):
             work=F.interpolate(work.float(),size=image_hw,mode='bilinear',align_corners=False)
         return probability_ellipticity(work.float().sigmoid()*observed[:,None],image_hw)
-    if len(logits)==0:
-        return logits.new_empty((*logits.shape[:2],2),dtype=torch.float32)
     # Keep native temporary tensors bounded also for loss-based selection
     # (all K candidates), rectangular inputs and future larger image sizes.
     chunk_size=min(chunk_size,max(1,(64*512*512)//(logits.shape[1]*image_hw[0]*image_hw[1])))
@@ -154,6 +179,94 @@ def native_ellipticity(logits, coverage, image_hw, *, chunk_size=64, coverage_in
     return torch.cat(parts,0)
 
 
+def _instance_moment_statistics(rows, batch_indices, image_hw, coverage):
+    """Native-pixel ellipticity and pixel-count gate for sparse GT instances.
+
+    Training batches already keep instance bboxes and coverage on the CPU.
+    Intersect those there, then reduce packed foreground pixels by instance.
+    Neither an N x H x W mask nor a per-instance CUDA read is needed. Each
+    overlapping instance owns its own pixels in the reduction.
+    """
+    h, w = image_hw
+    out = np.zeros((len(rows), 3), dtype=np.float32)
+    crops = []
+    for i, row in enumerate(rows):
+        if row is None:
+            continue
+        x0, y0 = int(row['x0']), int(row['y0'])
+        mask = row['mask'].detach()
+        sh, sw = mask.shape
+        xa, ya, xb, yb = max(0, x0), max(0, y0), min(w, x0+sw), min(h, y0+sh)
+        if xa < xb and ya < yb:
+            crops.append((i, xa, ya, mask[ya-y0:yb-y0, xa-x0:xb-x0]))
+    if not crops:
+        return out
+    if coverage is not None:
+        coverage = coverage.detach().to(device='cpu', dtype=torch.bool).reshape(-1, h, w).numpy()
+        image_indices = batch_indices.detach().cpu().numpy()
+
+    # Native callers can also supply device-resident masks. Stage each device
+    # once, not using a blocking .cpu() on every variable-size bbox.
+    masks = [None] * len(crops)
+    by_device = {}
+    for j, (_, _, _, mask) in enumerate(crops):
+        if mask.device.type == 'cpu':
+            masks[j] = mask.to(dtype=torch.bool).numpy()
+        else:
+            by_device.setdefault(mask.device, []).append(j)
+    for indices in by_device.values():
+        packed = torch.cat([crops[j][3].reshape(-1).bool() for j in indices]).cpu().numpy()
+        start = 0
+        for j in indices:
+            mask = crops[j][3]
+            end = start + mask.numel()
+            masks[j] = packed[start:end].reshape(mask.shape)
+            start = end
+
+    ids, xs, ys = [], [], []
+    pixels = 0
+
+    def reduce_packed():
+        group, x, y = np.concatenate(ids), np.concatenate(xs), np.concatenate(ys)
+        count = np.bincount(group, minlength=len(rows))
+        keep = count >= 2
+
+        def mean(values):
+            return np.bincount(group, weights=values, minlength=len(rows))[keep] / count[keep]
+
+        cx, cy = mean(x), mean(y)
+        vx = np.maximum(mean(x*x) - cx*cx, 0)
+        vy = np.maximum(mean(y*y) - cy*cy, 0)
+        vxy = mean(x*y) - cx*cy
+        scale = np.maximum(vx + vy, 1e-6)
+        out[keep, 0] = (vx - vy) / scale
+        out[keep, 1] = 2*vxy / scale
+        out[keep, 2] = 1
+
+    for (i, x0, y0, _), mask in zip(crops, masks):
+        if coverage is not None:
+            bh, bw = mask.shape
+            mask = mask & coverage[image_indices[i], y0:y0+bh, x0:x0+bw]
+        # Local integer coordinates keep raw sums well-conditioned. FP64
+        # statistics retain accuracy even for tiny sources at the far edge.
+        y, x = np.nonzero(mask)
+        if len(x) < 2:
+            continue
+        if pixels and pixels + len(x) > 2**20:
+            reduce_packed()
+            ids.clear()
+            xs.clear()
+            ys.clear()
+            pixels = 0
+        ids.append(np.full(len(x), i, dtype=np.intp))
+        xs.append(x)
+        ys.append(y)
+        pixels += len(x)
+    if pixels:
+        reduce_packed()
+    return out
+
+
 @torch.no_grad()
 def prepare_moment_targets(targets, *, image_hw, valid, labelled, prompts, batch):
     """Gate targets BEFORE full-resolution prediction work; no loss semantics change.
@@ -168,22 +281,17 @@ def prepare_moment_targets(targets, *, image_hw, valid, labelled, prompts, batch
     clipped=(centers[:,0]-rx<0)|(centers[:,0]+rx>w-1)|(centers[:,1]-ry<0)|(centers[:,1]+ry>h-1)
     active=targets['eligible'] & (~clipped|labelled)
     desired=ellipse_ellipticity(shapes).detach()
-    # Native-pixel GT moments: never threshold an area-downsampled tiny mask.
-    rows=prompts.get('instance_masks',[None]*len(centers))
-    for i in torch.where(labelled & active)[0].tolist():
-        row=rows[i]
-        if row is None:active[i]=False;continue
-        y0,x0=int(row['y0']),int(row['x0']);mask=row['mask'].to(device=shapes.device,dtype=torch.bool)
-        yy,xx=torch.where(mask);xx=xx+x0;yy=yy+y0
-        keep=(xx>=0)&(xx<w)&(yy>=0)&(yy<h)
-        xx,yy=xx[keep],yy[keep]
-        if batch is not None and 'band_valid_mask' in batch:
-            observed=batch['band_valid_mask'].to(shapes.device).reshape(-1,h,w)[prompts['batch_indices'][i]]
-            keep=observed[yy,xx].bool();xx,yy=xx[keep],yy[keep]
-        if len(xx)<2:active[i]=False;continue
-        xx=xx.float();yy=yy.float();xx-=xx.mean();yy-=yy.mean()
-        vx=xx.square().mean();vy=yy.square().mean();vxy=(xx*yy).mean();trace=(vx+vy).clamp_min(1e-6)
-        desired[i]=torch.stack(((vx-vy)/trace,2*vxy/trace))
+    # Use original observed pixels, not thresholded low-resolution targets.
+    rows=prompts.get('instance_masks')
+    if rows is not None and any(row is not None for row in rows):
+        coverage=None if batch is None else batch.get('band_valid_mask')
+        packed=torch.from_numpy(_instance_moment_statistics(
+            rows,prompts.get('batch_indices'),image_hw,coverage)).to(device=shapes.device)
+        have_instance=packed[:,2]>0
+        desired=torch.where((labelled & active & have_instance)[:,None],packed[:,:2],desired)
+        active &= ~labelled | have_instance
+    else:
+        active &= ~labelled
     # Holes in the catalog ellipse also make its visible moments incomplete.
     check=torch.where(active & ~labelled & (valid<1-1e-6).flatten(1).any(1))[0]
     if len(check):

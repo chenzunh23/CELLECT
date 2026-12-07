@@ -114,6 +114,7 @@ class LossWeights:
     confidence_pos_weight: float = 32.0
     confidence_loss_mode: str = "ordinal_legacy"
     confidence_ce_weights: Tuple[float, ...] = (1.0, 4.0, 8.0, 16.0, 32.0)
+    confidence_cumulative_weight: float = 0.0
     style_router_loss_weight: float = 0.0
     small_shape_loss_weight: float = 0.0
     small_shape_area_min: float = 20.0
@@ -213,6 +214,22 @@ def hard_ce_confidence_loss(
     weight: Optional[Tensor] = None,
 ) -> Tensor:
     """Weighted 5-class CE for mutually exclusive confidence levels."""
+    ce, _ = _hard_ce_confidence_terms(
+        logits, target, class_weights=class_weights, ignore_index=ignore_index, weight=weight,
+    )
+    return ce
+
+
+def _hard_ce_confidence_terms(
+    logits: Tensor,
+    target: Tensor,
+    *,
+    class_weights: Sequence[float],
+    ignore_index: int = -100,
+    weight: Optional[Tensor] = None,
+    include_cumulative: bool = False,
+) -> Tuple[Tensor, Optional[Tensor]]:
+    """Return CE and optional cumulative BCE on exactly the same supervision."""
 
     if logits.ndim != 4:
         raise ValueError("logits must be [B,L,H,W]")
@@ -221,6 +238,8 @@ def hard_ce_confidence_loss(
     levels = int(logits.shape[1])
     if len(class_weights) != levels:
         raise ValueError(f"confidence CE weights must have {levels} values, got {len(class_weights)}")
+    if include_cumulative and levels != 5:
+        raise ValueError("cumulative confidence BCE requires five confidence logits (levels 0–4)")
 
     valid = target != ignore_index
     if weight is not None:
@@ -229,14 +248,41 @@ def hard_ce_confidence_loss(
         weight = weight.to(device=logits.device, dtype=logits.dtype).clamp_min(0.0)
         valid = valid & (weight > 0)
     if not bool(valid.any()):
-        return logits.sum() * 0.0
+        zero = logits.sum() * 0.0
+        return zero, zero if include_cumulative else None
 
     safe_target = torch.where(valid, target, torch.zeros_like(target)).long()
     ce_weights = torch.as_tensor(tuple(float(v) for v in class_weights), device=logits.device, dtype=torch.float32)
-    per_pixel = F.cross_entropy(logits.float(), safe_target, weight=ce_weights, reduction="none").to(dtype=logits.dtype)
+    z = logits.float()
+    per_pixel = F.cross_entropy(z, safe_target, weight=ce_weights, reduction="none").to(dtype=logits.dtype)
     if weight is not None:
-        return (per_pixel * weight)[valid].sum() / weight[valid].sum().clamp_min(1.0)
-    return per_pixel[valid].mean()
+        denominator = weight[valid].sum().clamp_min(1.0)
+        ce = (per_pixel * weight)[valid].sum() / denominator
+    else:
+        ce = per_pixel[valid].mean()
+    if not include_cumulative:
+        return ce, None
+
+    # q_i = sum_{j>=i} softmax(z)_j. Its logit is the difference of the
+    # upper/lower log masses; use this instead of logit(q_i) near 0 and 1.
+    lower = torch.logcumsumexp(z[:, :-1], dim=1)
+    upper = torch.logcumsumexp(z[:, 1:].flip((1,)), dim=1).flip((1,))
+    thresholds = torch.arange(1, levels, device=logits.device).view(1, -1, 1, 1)
+    events = (safe_target[:, None] >= thresholds).to(dtype=z.dtype)
+    cumulative = F.binary_cross_entropy_with_logits(upper - lower, events, reduction="none").mean(dim=1)
+    cumulative = cumulative * ce_weights[safe_target]
+    if weight is not None:
+        return ce, (cumulative * weight)[valid].sum() / denominator
+    return ce, cumulative[valid].mean()
+
+
+CONFIDENCE_COMPONENT_KEYS = ("confidence_ce", "confidence_cumulative")
+
+
+def _active_confidence_components(weights: LossWeights) -> Tuple[str, ...]:
+    if weights.confidence_cumulative_weight > 0.0 and weights.confidence_outer_weight > 0.0:
+        return CONFIDENCE_COMPONENT_KEYS
+    return ()
 
 
 def small_shape_ordinal_suppression_loss(
@@ -538,7 +584,14 @@ def dense_losses(
     center_radius_px: float,
     debug_timer: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Tensor]:
-    if outputs['confidence'].shape[1]==1 and 'offset' in outputs:
+    heatmap = outputs["confidence"].shape[1] == 1 and "offset" in outputs
+    confidence_loss_mode = str(getattr(weights, "confidence_loss_mode", "ordinal_legacy")).lower()
+    cumulative_weight = float(weights.confidence_cumulative_weight)
+    if not math.isfinite(cumulative_weight) or cumulative_weight < 0.0:
+        raise ValueError("confidence_cumulative_weight must be finite and nonnegative")
+    if cumulative_weight and (heatmap or confidence_loss_mode not in {"ce_hard", "hard_ce"}):
+        raise ValueError("confidence_cumulative_weight requires the ordinal ce_hard confidence loss")
+    if heatmap:
         from sam_backbone.heatmap import dense_losses as heatmap_losses
         return heatmap_losses(outputs,batch,weights)
     # Debug
@@ -598,10 +651,10 @@ def dense_losses(
     # torch.cuda.synchronize()
     # seg_time = time.time()
     # print(f'[DEBUG] Segmentation loss computed in {seg_time - start_time:.3f} seconds.')
+    conf_components = {}
     if float(weights.confidence_outer_weight) <= 0.0:
         conf_loss = outputs["confidence"].sum() * 0.0
     else:
-        confidence_loss_mode = str(getattr(weights, "confidence_loss_mode", "ordinal_legacy")).lower()
         if confidence_loss_mode in {"ordinal", "ordinal_legacy", "cellect"}:
             conf_loss = ordinal_confidence_loss(
                 outputs["confidence"],
@@ -610,12 +663,17 @@ def dense_losses(
                 weight=conf_weight,
             )
         elif confidence_loss_mode in {"ce_hard", "hard_ce"}:
-            conf_loss = hard_ce_confidence_loss(
+            ce, cumulative = _hard_ce_confidence_terms(
                 outputs["confidence"],
                 conf_target,
                 class_weights=weights.confidence_ce_weights,
                 weight=conf_weight,
+                include_cumulative=bool(cumulative_weight),
             )
+            conf_loss = ce
+            if cumulative is not None:
+                conf_loss = ce + cumulative_weight * cumulative
+                conf_components = {"confidence_ce": ce, "confidence_cumulative": cumulative}
         else:
             raise ValueError(
                 "confidence_loss_mode must be one of ordinal_legacy or ce_hard, "
@@ -717,6 +775,7 @@ def dense_losses(
         "total": total,
         "seg": seg_loss,
         "confidence": conf_loss,
+        **conf_components,
         "shape": shape_loss,
         "center": center_loss,
         "small_shape": small_shape_loss,
@@ -2924,7 +2983,14 @@ def run_epoch(
         "mask_active": 0.0,
         "mask_weight_scale": 0.0,
     }
+    confidence_components = _active_confidence_components(weights)
+    sums.update({key: 0.0 for key in confidence_components})
     sums.update({key: 0. for key in GROUP_STAT_KEYS})
+    metric_sums = torch.zeros(len(sums) - 2, device=device, dtype=torch.float64)
+    # Keep the original weighted metrics, but don't fence CUDA once per scalar
+    # (or even once per batch when iteration logging is disabled).
+    scalar_metric_keys = tuple(key for key in sums
+                               if key not in GROUP_STAT_KEYS and key not in ("mask_active", "mask_weight_scale"))
     count = 0
     rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
     debug_start = int(debug_batch_start)
@@ -3242,37 +3308,18 @@ def run_epoch(
 
         batch_size = int(image.shape[0])
         count += batch_size
-        sums["total"] += float(total.detach()) * batch_size
-        sums["seg"] += float(losses["seg"].detach()) * batch_size
-        sums["confidence"] += float(losses["confidence"].detach()) * batch_size
-        sums["shape"] += float(losses["shape"].detach()) * batch_size
-        sums["center"] += float(losses["center"].detach()) * batch_size
-        if "offset" in losses:
-            sums["offset"] += float(losses["offset"].detach()) * batch_size
-        sums["small_shape"] += float(losses["small_shape"].detach()) * batch_size
-        sums["style_router"] += float(losses["style_router"].detach()) * batch_size
-        sums["triplet"] += float(triplet.detach()) * batch_size
-        sums["ex_class"] += float(ex_class.detach()) * batch_size
-        sums["en_class"] += float(en_class.detach()) * batch_size
-        sums["mask"] += float(mask_losses["total"].detach()) * batch_size
-        sums["mask_gt"] += float(mask_losses["gt_total"].detach()) * batch_size
-        sums["mask_pred"] += float(mask_losses["pred_total"].detach()) * batch_size
-        sums["mask_dice"] += float(mask_losses["dice"].detach()) * batch_size
-        sums["mask_bce"] += float(mask_losses["bce"].detach()) * batch_size
-        sums["mask_centroid"] += float(mask_losses["centroid"].detach()) * batch_size
-        sums["mask_moment"] += float(mask_losses["moment"].detach()) * batch_size
-        sums["mask_outside"] += float(mask_losses["outside"].detach()) * batch_size
-        sums["mask_area"] += float(mask_losses["area"].detach()) * batch_size
-        sums["mask_max_area"] += float(mask_losses["max_area"].detach()) * batch_size
-        sums["mask_pred_iou"] += float(mask_losses["pred_iou"].detach()) * batch_size
-        sums["mask_stability"] += float(mask_losses["stability"].detach()) * batch_size
-        sums["mask_prompts"] += float(mask_losses["prompts"].detach()) * batch_size
-        sums["mask_gt_prompts"] += float(mask_losses["gt_prompts"].detach()) * batch_size
-        sums["mask_pred_prompts"] += float(mask_losses["pred_prompts"].detach()) * batch_size
-        sums["mask_supervised_prompts"] += float(mask_losses["supervised_prompts"].detach()) * batch_size
-        group_stats = dict(zip(GROUP_STAT_KEYS, mask_losses["group_stats"].detach().cpu().tolist()))
-        for key, value in group_stats.items():
-            sums[key] += value
+        scalars = {key: losses[key] for key in ("seg", "confidence", "shape", "center", "small_shape", "style_router")}
+        scalars.update({key: losses[key] for key in confidence_components})
+        scalars.update(total=total, triplet=triplet, ex_class=ex_class, en_class=en_class,
+                       offset=losses["offset"] if "offset" in losses else total.new_zeros(()),
+                       mask=mask_losses["total"], mask_gt=mask_losses["gt_total"], mask_pred=mask_losses["pred_total"])
+        for key in scalar_metric_keys:
+            if key not in scalars:
+                scalars[key] = mask_losses[key.removeprefix("mask_")]
+        scalar_values = torch.stack([scalars[key].detach() for key in scalar_metric_keys]).to(torch.float64)
+        n_scalar = len(scalar_metric_keys)
+        metric_sums[:n_scalar].add_(scalar_values, alpha=batch_size)
+        metric_sums[n_scalar:n_scalar + len(GROUP_STAT_KEYS)].add_(mask_losses["group_stats"].detach())
         sums["mask_active"] += float(mask_active) * batch_size
         sums["mask_weight_scale"] += float(mask_weight_scale) * batch_size
         should_log_iteration = (
@@ -3282,45 +3329,47 @@ def run_epoch(
             and (optimizer_step % int(iteration_log_interval) == 0)
         )
         if should_log_iteration:
+            local_scalars = dict(zip(scalar_metric_keys, scalar_values.cpu().tolist()))
+            group_stats = dict(zip(GROUP_STAT_KEYS, mask_losses["group_stats"].detach().cpu().tolist()))
             local_metrics = {
-                "loss/total": float(total.detach()),
+                "loss/total": local_scalars["total"],
             }
             if float(weights.confidence_outer_weight) > 0.0:
-                local_metrics["loss/confidence"] = float(losses["confidence"].detach())
+                local_metrics["loss/confidence"] = local_scalars["confidence"]
+                for key in confidence_components:
+                    local_metrics[f"loss/{key}"] = local_scalars[key]
             if float(weights.segmentation_outer_weight) > 0.0:
-                local_metrics["loss/seg"] = float(losses["seg"].detach())
+                local_metrics["loss/seg"] = local_scalars["seg"]
             if float(weights.shape_outer_weight) > 0.0:
-                local_metrics["loss/shape"] = float(losses["shape"].detach())
+                local_metrics["loss/shape"] = local_scalars["shape"]
             if float(weights.center_position) > 0.0:
-                local_metrics["loss/center"] = float(losses["center"].detach())
+                local_metrics["loss/center"] = local_scalars["center"]
             if 'offset' in outputs and weights.offset_loss_weight>0:
-                local_metrics['loss/offset']=float(losses['offset'].detach())
+                local_metrics['loss/offset'] = local_scalars["offset"]
             if float(weights.small_shape_loss_weight) > 0.0:
-                local_metrics["loss/small_shape"] = float(losses["small_shape"].detach())
+                local_metrics["loss/small_shape"] = local_scalars["small_shape"]
             if float(weights.style_router_loss_weight) > 0.0:
-                local_metrics["loss/style_router"] = float(losses["style_router"].detach())
+                local_metrics["loss/style_router"] = local_scalars["style_router"]
                 style_alpha = outputs.get("style_alpha")
                 if style_alpha is not None:
                     local_metrics["style/alpha_mean"] = float(style_alpha.detach().float().mean())
             if triplet_enabled and float(weights.triplet_outer_weight) > 0.0:
-                local_metrics["loss/triplet"] = float(triplet.detach())
+                local_metrics["loss/triplet"] = local_scalars["triplet"]
             if ex_enabled and float(weights.matcher_outer_weight) > 0.0:
-                local_metrics["loss/ex_class"] = float(ex_class.detach())
+                local_metrics["loss/ex_class"] = local_scalars["ex_class"]
             if en_enabled and float(weights.matcher_outer_weight) > 0.0:
-                local_metrics["loss/en_class"] = float(en_class.detach())
+                local_metrics["loss/en_class"] = local_scalars["en_class"]
             active_mask_keys = active_mask_loss_keys(weights)
             local_metrics["loss/mask_outer_weight_effective"] = float(effective_mask_outer_weight)
             if float(effective_mask_outer_weight) > 0.0 and active_mask_keys:
-                local_metrics["loss/mask"] = float(mask_losses["total"].detach())
+                local_metrics["loss/mask"] = local_scalars["mask"]
                 local_metrics["loss/mask_weighted"] = float((float(effective_mask_outer_weight) * mask_losses["total"]).detach())
-                local_metrics["loss/mask_gt"] = float(mask_losses["gt_total"].detach())
-                local_metrics["loss/mask_pred"] = float(mask_losses["pred_total"].detach())
+                local_metrics["loss/mask_gt"] = local_scalars["mask_gt"]
+                local_metrics["loss/mask_pred"] = local_scalars["mask_pred"]
                 for key in active_mask_keys:
-                    local_metrics[f"loss/mask_{key}"] = float(mask_losses[key].detach())
-                local_metrics["loss/mask_prompts"] = float(mask_losses["prompts"].detach())
-                local_metrics["loss/mask_gt_prompts"] = float(mask_losses["gt_prompts"].detach())
-                local_metrics["loss/mask_pred_prompts"] = float(mask_losses["pred_prompts"].detach())
-                local_metrics["loss/mask_supervised_prompts"] = float(mask_losses["supervised_prompts"].detach())
+                    local_metrics[f"loss/mask_{key}"] = local_scalars[f"mask_{key}"]
+                for key in ("mask_prompts", "mask_gt_prompts", "mask_pred_prompts", "mask_supervised_prompts"):
+                    local_metrics[f"loss/{key}"] = local_scalars[key]
                 local_metrics["loss/mask_active"] = float(mask_active)
                 local_metrics["loss/mask_weight_scale"] = float(mask_weight_scale)
                 local_metrics.update(group_stats)
@@ -3332,10 +3381,11 @@ def run_epoch(
                     dtype=torch.float64,
                 )
                 dist.all_reduce(packed, op=dist.ReduceOp.SUM)
-                denom = float(packed[-1].item()) if float(packed[-1].item()) > 0.0 else 1.0
+                *values, denom = packed.cpu().tolist()
+                denom = denom if denom > 0.0 else 1.0
                 local_metrics = {
-                    key: float(packed[idx].item()) if key in GROUP_STAT_KEYS else float(packed[idx].item()) / denom
-                    for idx, key in enumerate(metric_keys)
+                    key: value if key in GROUP_STAT_KEYS else value / denom
+                    for key, value in zip(metric_keys, values)
                 }
             if any(key in local_metrics for key in GROUP_STAT_KEYS):
                 grouped = finish_group_metrics({key: local_metrics.pop(key) for key in GROUP_STAT_KEYS}, weights)
@@ -3375,12 +3425,12 @@ def run_epoch(
         if watchdog is not None:
             watchdog.mark('waiting_for_next_batch', next_batch=int(batch_idx)+1)
     progress.close()
+    trailing = metric_sums.new_tensor([sums["mask_active"], sums["mask_weight_scale"], count])
+    packed = torch.cat((metric_sums, trailing))
     if distributed and dist.is_available() and dist.is_initialized():
-        keys = list(sums.keys())
-        packed = torch.tensor([sums[key] for key in keys] + [float(count)], device=device, dtype=torch.float64)
         dist.all_reduce(packed, op=dist.ReduceOp.SUM)
-        sums = {key: float(packed[idx].item()) for idx, key in enumerate(keys)}
-        count = int(packed[-1].item())
+    *values, count = packed.cpu().tolist()
+    sums = dict(zip((*scalar_metric_keys, *GROUP_STAT_KEYS, "mask_active", "mask_weight_scale"), values))
     # print(f"[DEBUG] Epoch completed in {time.time() - t_epoch_start:.3f} seconds.")
     return finish_group_metrics({key: val if key in GROUP_STAT_KEYS else val / max(count, 1)
                                  for key, val in sums.items()}, weights)
@@ -3456,6 +3506,8 @@ def validate_epoch(
         "mask_pred_prompts": 0.0,
         "mask_supervised_prompts": 0.0,
     }
+    confidence_components = _active_confidence_components(weights)
+    sums.update({key: 0.0 for key in confidence_components})
     sums.update({key: 0. for key in GROUP_STAT_KEYS})
     count = 0
     det_totals = _init_detection_totals(band_names, collect_candidate_stats=collect_candidate_stats) if compute_detection else None
@@ -3559,6 +3611,10 @@ def validate_epoch(
         sums["total"] += float(total.detach()) * batch_size
         sums["seg"] += float(losses["seg"].detach()) * batch_size
         sums["confidence"] += float(losses["confidence"].detach()) * batch_size
+        if confidence_components:
+            values = torch.stack([losses[key].detach() for key in confidence_components]).cpu().tolist()
+            for key, value in zip(confidence_components, values):
+                sums[key] += float(value) * batch_size
         sums["shape"] += float(losses["shape"].detach()) * batch_size
         sums["center"] += float(losses["center"].detach()) * batch_size
         if "offset" in losses:

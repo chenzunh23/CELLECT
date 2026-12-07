@@ -916,7 +916,17 @@ def load_cellect_model(
 ) -> tuple[torch.nn.Module, dict]:
     cfg = read_json(config if config is not None else checkpoint.parent / "run_config.json")
     top = cfg.get("_top", {})
-    ckpt = torch.load(checkpoint, map_location=device)
+    # Training checkpoints also contain the optimizer and NumPy RNG state.
+    # Keep restricted deserialization and stage the checkpoint on CPU.
+    from numpy.core.multiarray import _reconstruct
+
+    rng_state_globals = [
+        (_reconstruct, "numpy.core.multiarray._reconstruct"),
+        (_reconstruct, "numpy._core.multiarray._reconstruct"),
+        np.ndarray, np.dtype, type(np.dtype("uint32")),
+    ]
+    with torch.serialization.safe_globals(rng_state_globals):
+        ckpt = torch.load(checkpoint, map_location="cpu", weights_only=True)
     state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
     if isinstance(ckpt, dict) and ckpt.get("args"):
         cfg.update({k: v for k, v in ckpt["args"].items() if k not in cfg})

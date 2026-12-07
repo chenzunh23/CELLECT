@@ -37,6 +37,16 @@ CUDA_VISIBLE_DEVICES=0 python eval/hsctiles/eval_hsctile_pack.py \
 
 ## Interactive Browser
 
+Click **Astro Viewer** to open the fixed Abell, COSMOS, and HSC comparisons.
+Select the checkpoints and optionally add mock inputs. Missing results are
+evaluated on CUDA 0, with a progress display before the catalog opens.
+
+For HSC training tiles, use `--dataset hsc_image --hsc-grid-mode zarr` and
+point `--hsc-image-root` to the older `compressed_zarr` root or the newer
+`compact_injection_training/zarr` root. The same reader supports directory
+stores, cold ZIPs, and symlinks to cold ZIPs. Detection uses the RGB channels
+from the selected Zarr directly.
+
 Heatmap checkpoints have a threshold slider/number input in the **second toolbar
 row**, initially 0.5 (`--heatmap-threshold` sets its startup value). Apply a number
 or release the slider to update centers/Kron from cached logits, floating offsets
