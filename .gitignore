@@ -23,5 +23,7 @@ vis/
 debug.sh
 patches/
 eval/hsctiles/interactive*/**
+/eval/hsctiles/interactive_selected
+/eval/hsctiles/interactive_sessions
 *.pyc
 tmp.txt
