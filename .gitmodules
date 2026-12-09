@@ -1,3 +1,3 @@
 [submodule "viewer"]
 	path = viewer
-	url = /data/czh23/viewer/git/viewer.git
+	url = ../astro-viewers.git
