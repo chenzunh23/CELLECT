@@ -283,3 +283,78 @@ class GradientDebugger:
             angle_definition='degrees acos(dot/(L2*L2)); exact parameter vectors, no projection; zero norms have defined=0',
             parameter_definition='requires_grad, positive optimizer LR, excluding proposal/encoder frozen by the training schedule',
             frozen_prefixes=list(frozen_prefixes))
+
+
+def create_gradient_debugger(args, train_ds, train_records, collate_cutouts, out_dir, run, *, is_main):
+    from secrets import token_hex
+    import wandb
+
+    gradient_run = None
+    gradient_debugger = None
+    if args.gradient_debug:
+        if args.model_variant != 'sam_per_band':
+            raise ValueError('--gradient-debug currently requires --model-variant sam_per_band')
+        if is_main and run is not None:
+            try:
+                gradient_run = wandb.init(project=str(args.wandb_project),
+                    entity=str(args.wandb_entity) if args.wandb_entity else None,
+                    name=f'{args.wandb_run_name or out_dir.name}-gradient_debug',
+                    group='gradient_debug',job_type='gradient_debug',dir=str(out_dir),
+                    mode=str(args.wandb_mode),reinit='create_new',
+                    id=token_hex(8), resume='never',
+                    settings=wandb.Settings(console='off'),
+                    config=dict(training_run_id=run.id,training_output=str(out_dir),
+                        interval=args.gradient_debug_interval,
+                        samples_per_dataset=args.gradient_debug_samples_per_dataset,
+                        probe_config=args.gradient_debug_probes,
+                        probe_batch_size=args.gradient_debug_batch_size,
+                        probe_mode='eval gradients after optimizer update; fixed examples',
+                        full_mixture='weighted by training record counts; samples=0 enables full traversal'))
+                gradient_run.define_metric('iteration')
+                gradient_run.define_metric('gradient_debug/*',step_metric='iteration')
+            except Exception as exc:
+                print(f'WARNING: gradient_debug W&B unavailable; local JSONL still enabled: {exc}',flush=True)
+
+        def gradient_log(metrics, iteration, epoch):
+            if gradient_run is not None:
+                gradient_run.log({**{f'gradient_debug/{k}':v for k,v in metrics.items()},
+                                  'iteration':int(iteration),'epoch':int(epoch)},step=int(iteration))
+
+        gradient_debugger = GradientDebugger(train_ds,train_records,collate_cutouts,
+            out_dir/'gradient_debug',interval=int(args.gradient_debug_interval),
+            samples_per_dataset=int(args.gradient_debug_samples_per_dataset),
+            batch_size=int(args.gradient_debug_batch_size),seed=int(args.seed),log_fn=gradient_log,
+            hang_timeout_seconds=float(args.gradient_debug_hang_timeout),
+            probe_config=args.gradient_debug_probes)
+        if is_main:
+            print('[gradient_debug] enabled: group=gradient_debug; exact parameter dot products; '
+                  f'fixed probes={ {k:len(v) for k,v in gradient_debugger.indices.items()} }; '
+                  'full = record-weighted dataset mixture',flush=True)
+            if gradient_debugger.cohorts:
+                print(f'[gradient_debug] scene cohorts={ {k:len(v) for k,v in gradient_debugger.cohorts.items()} }; '
+                      'cohort gradients reuse the same forwards and are excluded from full mixture',flush=True)
+    return gradient_debugger, gradient_run
+
+
+def gradient_probe_losses(model, batch, *, forward, autocast, device, weights, dense_loss, mask_loss,
+                          triplet_loss, ex_loss, en_loss, mask_active, mask_weight, interval_scale):
+    """Measure the same active, weighted loss terms as the live optimizer update."""
+    image = batch["image"].to(device=device, dtype=torch.float32)
+    with autocast():
+        outputs = forward(model, image, batch)
+        proposal = dense_loss(outputs, batch)["total"]
+        if triplet_loss is not None:
+            proposal = proposal + weights.triplet_outer_weight * triplet_loss(outputs, batch)
+        if ex_loss is not None and hasattr(model, "EX") and image.shape[1] > 1:
+            proposal = proposal + weights.matcher_outer_weight * ex_loss(model.EX, outputs, batch)
+        if en_loss is not None and hasattr(model, "EN"):
+            proposal = proposal + weights.matcher_outer_weight * en_loss(model.EN, outputs, batch)
+        mask = proposal.new_zeros(())
+        stats = {"mask_outer_weight": float(mask_weight), "mask_interval_scale": float(interval_scale),
+                 "mask_active": float(mask_active)}
+        if mask_active:
+            result = mask_loss(model, outputs, batch)
+            mask = float(mask_weight) * float(interval_scale) * result["total"]
+            for key in ("prompts", "gt_prompts", "pred_prompts", "supervised_prompts"):
+                stats["mask_" + key] = float(result[key].detach())
+    return {"proposal_loss": proposal, "mask_loss": mask, "stats": stats}

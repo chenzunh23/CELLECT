@@ -5,7 +5,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch import Tensor
+from torch import Tensor, nn
 
 
 def binary_segmentation_logits(seg_logits: Tensor) -> Tensor:
@@ -137,24 +137,6 @@ def flatten_band_masks(mask: Tensor) -> List[Tensor]:
     if mask.ndim == 3:
         return [item for item in mask]
     return []
-
-
-def filter_points_by_ignore_mask(pred_xy: np.ndarray, ignore_mask: Optional[Tensor]) -> np.ndarray:
-    if ignore_mask is None or pred_xy.size == 0:
-        return pred_xy
-    mask_np = ignore_mask.detach().cpu().numpy().astype(bool)
-    if mask_np.ndim != 2:
-        return pred_xy
-    h, w = mask_np.shape
-    keep = []
-    for xy in pred_xy:
-        x = int(round(float(xy[0])))
-        y = int(round(float(xy[1])))
-        if x < 0 or y < 0 or x >= w or y >= h:
-            keep.append(True)
-        else:
-            keep.append(not bool(mask_np[y, x]))
-    return pred_xy[np.asarray(keep, dtype=bool)]
 
 
 def filter_points_by_mask_with_count(pred_xy: np.ndarray, mask: Optional[Tensor]) -> Tuple[np.ndarray, int]:
@@ -349,3 +331,43 @@ def nearest_candidate_indices(
             else:
                 selected = torch.cat([selected, pos_order[:1]], dim=0)
     return selected
+
+
+def unwrap_model(model: nn.Module) -> nn.Module:
+    """Return the original model under DDP, local DDP helper, or torch.compile."""
+
+    current = model
+    while True:
+        if hasattr(current, "module"):
+            current = current.module  # type: ignore[assignment]
+            continue
+        if hasattr(current, "_ddp_wrapped_model"):
+            current = current._ddp_wrapped_model  # type: ignore[attr-defined,assignment]
+            continue
+        if hasattr(current, "_orig_mod"):
+            current = current._orig_mod  # type: ignore[attr-defined,assignment]
+            continue
+        return current
+
+
+def model_forward_with_batch_context(
+    model: nn.Module,
+    image: Tensor,
+    batch: Dict[str, object],
+) -> Dict[str, Tensor]:
+    """Forward a model with optional dataset-processing context."""
+
+    base_model = unwrap_model(model)
+    if not bool(getattr(base_model, "supports_processing_ids", False)):
+        return model(image)
+    processing_ids = batch.get("processing_id")
+    if processing_ids is None:
+        sources = batch.get("dataset_source", [])
+        processing_ids = torch.tensor(
+            [1 if str(source).lower() == "denoised" else 0 for source in sources],
+            dtype=torch.long,
+        )
+    if not torch.is_tensor(processing_ids):
+        processing_ids = torch.as_tensor(processing_ids, dtype=torch.long)
+    processing_ids = processing_ids.to(device=image.device, dtype=torch.long, non_blocking=True)
+    return model(image, processing_ids=processing_ids)

@@ -9,6 +9,7 @@ from typing import List, Optional, Tuple
 import math
 import numpy as np
 from astropy.io import fits
+from .grid_policy import GAP_PREFIX
 
 @dataclass(frozen=True)
 class TileSpec:
@@ -136,7 +137,7 @@ def _read_det_background_mask(path: Path, shape_yx: Tuple[int, int], origin_xy: 
     return ~footprint
 
 def edge_aligned_starts(length: int, tile_size: int, stride: int) -> List[int]:
-    """Return floor-count stride starts with the final tile aligned to the edge.
+    """Historical axis IDs, retained for old selectors/viewers (may leave a gap).
 
     For length=4200, tile_size=512, stride=368 this returns 11 starts.  The last
     regular stride start is replaced by 4200-512=3688, matching the requested
@@ -158,7 +159,10 @@ def make_tile_specs(
     stride: int,
     compare_origin: Optional[Tuple[int, int]],
 ) -> List[TileSpec]:
+    """Preserve the historical grid and append only missing coverage windows."""
     width, height = image_shape
+    if min(width, height, tile_size, stride) <= 0 or stride > tile_size:
+        raise ValueError("A covering grid needs positive dimensions and 0 < stride <= tile_size")
     x_starts = edge_aligned_starts(width, tile_size, stride)
     y_starts = edge_aligned_starts(height, tile_size, stride)
     specs: List[TileSpec] = []
@@ -175,4 +179,24 @@ def make_tile_specs(
     if compare_origin is not None and compare_origin not in seen:
         x0, y0 = compare_origin
         specs.append(TileSpec(name=f"sam_x{x0}_y{y0}", x0=x0, y0=y0, size=tile_size, kind="compare"))
+        seen.add(compare_origin)
+
+    def additions(starts):
+        # The historical rule *replaces* the last stride start by the edge.
+        # Restore it only if necessary. A one-window axis may miss its origin.
+        if starts[0] > 0:
+            return [0]
+        if len(starts) > 1 and starts[-1] - starts[-2] > tile_size:
+            return [starts[-2] + stride]
+        return []
+
+    new_x, new_y = additions(x_starts), additions(y_starts)
+    for row, y in enumerate(y_starts + new_y):
+        for col, x in enumerate(x_starts + new_x):
+            if row < len(y_starts) and col < len(x_starts):
+                continue
+            x0, y0 = parent_origin[0] + x, parent_origin[1] + y
+            if (x0, y0) not in seen:
+                name = f"{GAP_PREFIX}r{row:02d}_c{col:02d}_x{x0}_y{y0}"
+                specs.append(TileSpec(name, x0, y0, tile_size, row, col))
     return specs

@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Dict, Mapping, Optional, Sequence, Tuple
 
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
-from .build import SamPerBandImageEncoder, build_per_band_sam_encoder
+from .build import SamPerBandImageEncoder, _load_state_dict, build_per_band_sam_encoder
 from .decoder import SamCellectDecoder
 from .mask_decoder import MaskDecoder
 from .prompt_encoder import PromptEncoder
@@ -196,10 +196,23 @@ class SamCellect2D(nn.Module):
         return torch.cat(mask_chunks, dim=0), torch.cat(iou_chunks, dim=0)
 
 
+def _initialize_scratch_vit(encoder: nn.Module) -> None:
+    """Initialize each ViT patch as a linear projection and each attention/MLP projection with Xavier."""
+    projection = encoder.patch_embed.proj
+    nn.init.xavier_uniform_(projection.weight.flatten(1))
+    nn.init.zeros_(projection.bias)
+    for module in encoder.blocks.modules():
+        if isinstance(module, nn.Linear):
+            nn.init.xavier_uniform_(module.weight)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+
+
 def build_sam_cellect2d(
     model_type: str = "vit_b",
     *,
     checkpoint: Optional[str | Path] = None,
+    random_init: bool = False,
     num_bands: int = 5,
     image_size: int = 512,
     patch_size: int = 16,
@@ -238,15 +251,18 @@ def build_sam_cellect2d(
     proposal_mode: str = 'ordinal',
     heatmap_image_fusion: bool = False,
 ) -> SamCellect2D:
+    if random_init and checkpoint is not None:
+        raise ValueError("Random initialization cannot load a SAM checkpoint")
     psf_encoder_injection = str(psf_encoder_injection)
     if psf_encoder_injection not in {"none", "pre_neck", "post_neck", "both"}:
         raise ValueError(
             "psf_encoder_injection must be one of 'none', 'pre_neck', 'post_neck', or 'both', "
             f"got {psf_encoder_injection!r}"
         )
+    loaded_checkpoint = _load_state_dict(checkpoint) if checkpoint is not None else None
     encoder = build_per_band_sam_encoder(
         model_type,
-        checkpoint=checkpoint,
+        checkpoint=loaded_checkpoint,
         num_bands=num_bands,
         image_size=image_size,
         patch_size=patch_size,
@@ -296,15 +312,20 @@ def build_sam_cellect2d(
         enable_matchers=enable_matchers,
         dynamic_image_size=dynamic_image_size,
     )
-    if checkpoint is not None:
-        load_sam_prompt_mask_checkpoint(model, checkpoint)
+    if random_init:
+        # Initialize last so the proposal and mask heads share their ordinary
+        # seeded construction order with checkpoint-initialized experiments.
+        _initialize_scratch_vit(encoder.image_encoder)
+    if loaded_checkpoint is not None:
+        load_sam_prompt_mask_checkpoint(model, loaded_checkpoint)
     return model
 
 
-def load_sam_prompt_mask_checkpoint(model: SamCellect2D, checkpoint: str | Path) -> None:
-    state = torch.load(Path(checkpoint).expanduser(), map_location="cpu")
-    if isinstance(state, dict) and "model" in state and isinstance(state["model"], dict):
-        state = state["model"]
+def load_sam_prompt_mask_checkpoint(
+    model: SamCellect2D,
+    checkpoint: str | Path | Mapping[str, Tensor],
+) -> None:
+    state = _load_state_dict(checkpoint)
     prompt_state = {
         key.removeprefix("prompt_encoder."): value
         for key, value in state.items()

@@ -9,20 +9,25 @@ model construction, and distributed training orchestration.
 
 from __future__ import annotations
 
-from utils.detection_metadata import sample_band_name, valid_predictions
-from utils.gradient_debug import GradientDebugger
+from utils.gradient_debug import create_gradient_debugger
+from utils.training_config import _parse_training_args, build_arg_parser, configure_proposals, validate_training_args
+from utils.training_reports import (
+    _write_eval_sources_csv, _write_linking_metrics_json, create_prediction_recorder, wandb_epoch_metrics,
+)
 from utils.hang_debug import register_worker_stack_dump
 
 import argparse
-import csv
+import fcntl
 import json
 import os
 import random
 import wandb
+from contextlib import suppress
 from functools import partial
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
+import sys
+from typing import Optional, Sequence
 
 import numpy as np
 import torch
@@ -30,19 +35,17 @@ import torch.distributed as dist
 from torch import nn
 from torch.utils.data import DataLoader, Subset
 from torch.utils.data.distributed import DistributedSampler
-from tqdm import tqdm
 
 from astro_cellect2d import AstroUNet2D, FusedEncoderMultiBandAstroCELLECT2D, MultiBandAstroCELLECT2D
 from astro_match_eval import parse_ex_band_pairs as parse_matcher_ex_band_pairs
 from sam_backbone import build_sam_cellect2d
+from sam_backbone.losses import mask_outer_weight_for_epoch
 from astro_train_data import (
     AstroCutoutDataset,
     _expand_path,
     _record_name_aliases,
     collate_cutouts,
     discover_cutout_records,
-    load_meas_catalog,
-    make_targets,
     split_records,
 )
 from astro_train_zarr_data import (
@@ -58,42 +61,28 @@ from astro_train_zarr_data import (
 from astro_train_ops import (
     HardTripletLoss,
     LossWeights,
-    active_mask_loss_keys,
-    detect_centers,
-    detect_centers_with_en,
-    detect_centers_with_ex_link,
-    evaluate_detection,
     generate_pu_pseudo_labels,
-    parse_ex_band_pairs,
-    model_forward_with_batch_context,
     run_epoch,
-    unwrap_model,
     validate_epoch,
 )
 from utils.train_eval_utils import (
     WarmupStepIterationLR,
-    as_numpy_centers as _as_numpy_centers,
-    as_numpy_ids as _as_numpy_ids,
-    as_numpy_mask as _as_numpy_mask,
-    band_name as _band_name,
     checkpoint_payload as _checkpoint_payload,
     cleanup_distributed as _cleanup_distributed,
     filter_records_by_patches as _filter_records_by_patches,
-    flat_per_band_outputs as _flat_per_band_outputs,
-    format_float as _format_float,
-    greedy_point_mapping as _greedy_point_mapping,
     is_main as _is_main,
     loader_kwargs as _loader_kwargs,
     parse_patch_specs as _parse_patch_specs,
-    point_in_mask_np as _point_in_mask_np,
-    radec_from_wcs as _radec_from_wcs,
     record_patch_label as _record_patch_label,
     sam_optimizer_param_groups,
     setup_distributed as _setup_distributed,
     state_dict_cpu_copy as _state_dict_cpu_copy,
     sync_distributed as _sync_distributed,
-    wcs_for_path as _wcs_for_path,
     wrap_ddp as _wrap_ddp,
+)
+from utils.training_resume import (
+    atomic_save, gather_rng, load_cellect_checkpoint, records_digest, restore_rng,
+    restore_training, training_state,
 )
 
 
@@ -211,6 +200,8 @@ def _init_wandb_or_disable(
             mode=str(args.wandb_mode),
         )
     except Exception as exc:
+        if args.wandb_mode == "online" and os.environ.get("WANDB_RESUME", "").lower() == "must":
+            raise RuntimeError("W&B could not resume the required run (WANDB_RESUME=must)") from exc
         print(
             "WARNING: wandb initialization failed; continuing with wandb disabled. "
             f"{type(exc).__name__}: {exc}",
@@ -229,1361 +220,55 @@ def _init_wandb_or_disable(
     return run
 
 
-@torch.no_grad()
-def _write_eval_sources_csv(
-    model: nn.Module,
-    loader: DataLoader,
-    path: Path,
-    *,
-    device: torch.device,
-    fits_hdu: int,
-    threshold: float,
-    nms_radius: int,
-    confidence_score: str,
-    use_ordinal_expectation: bool,
-    debug_ordinal_expectation: bool,
-    center_refinement: str,
-    center_refinement_radius: int,
-    match_radius: float,
-    pixel_scale_arcsec: float,
-    use_en_postprocess: bool,
-    en_candidate_count: int,
-    en_threshold: float,
-    use_ex_link_postprocess: bool,
-    ex_link_threshold: float,
-    ex_band_pairs: Sequence[Tuple[int, int]] | None,
-    band_names: Sequence[str],
-    show_progress: bool,
-) -> int:
-    model.eval()
-    base_model = unwrap_model(model)
-    rows: list[dict[str, object]] = []
-    wcs_cache: dict[tuple[str, int], object] = {}
-    source_id = 0
-
-    def append_row(
-        batch: dict[str, object],
-        item_idx: int,
-        source_type: str,
-        x: float,
-        y: float,
-        *,
-        band_idx: int,
-        source_index: int,
-        member_count: int = 1,
-        member_bands: str = "",
-        member_centers: object = "",
-        match_info: dict[str, object] | None = None,
-    ) -> None:
-        nonlocal source_id
-        def _mask_at(mask_key: str, band_mask_key: str) -> bool:
-            mask_obj: object | None = None
-            if band_idx >= 0 and band_mask_key in batch:
-                band_masks = batch[band_mask_key]  # type: ignore[index]
-                try:
-                    mask_obj = band_masks[item_idx, band_idx]  # type: ignore[index]
-                except Exception:
-                    mask_obj = None
-            if mask_obj is None and mask_key in batch:
-                masks = batch[mask_key]  # type: ignore[index]
-                try:
-                    mask_obj = masks[item_idx]  # type: ignore[index]
-                except Exception:
-                    mask_obj = None
-            if mask_obj is None:
-                return False
-            try:
-                mask_np = mask_obj.detach().cpu().numpy().astype(bool)  # type: ignore[attr-defined]
-            except Exception:
-                mask_np = np.asarray(mask_obj, dtype=bool)
-            if mask_np.ndim != 2:
-                return False
-            xi = int(round(float(x)))
-            yi = int(round(float(y)))
-            if xi < 0 or yi < 0 or yi >= mask_np.shape[0] or xi >= mask_np.shape[1]:
-                return False
-            return bool(mask_np[yi, xi])
-
-        image_paths = batch["image_paths"][item_idx]  # type: ignore[index]
-        image_path = ""
-        if isinstance(image_paths, (list, tuple)) and image_paths:
-            safe_band_idx = min(max(int(band_idx), 0), len(image_paths) - 1)
-            image_path = str(image_paths[safe_band_idx])
-        wcs = _wcs_for_path(image_path, fits_hdu, wcs_cache) if image_path else None
-        ra_deg, dec_deg = _radec_from_wcs(wcs, x, y)
-        x0 = int(batch["x0"][item_idx])  # type: ignore[index]
-        y0 = int(batch["y0"][item_idx])  # type: ignore[index]
-        match_info = match_info or {}
-        match_x = match_info.get("match_x_local", "")
-        match_y = match_info.get("match_y_local", "")
-        match_ra_deg = float("nan")
-        match_dec_deg = float("nan")
-        if match_x != "" and match_y != "":
-            match_ra_deg, match_dec_deg = _radec_from_wcs(wcs, float(match_x), float(match_y))
-        strict_center_only = _mask_at("strict_center_only_mask", "band_strict_center_only_mask")
-        strict_ignored = _mask_at("strict_ignore_mask", "band_strict_ignore_mask")
-        ignored = _mask_at("ignore_mask", "band_ignore_mask")
-        ordinary_ignored = ignored
-        source_id += 1
-        rows.append(
-            {
-                "source_id": source_id,
-                "record": batch["name"][item_idx],  # type: ignore[index]
-                "tract": batch["tract"][item_idx],  # type: ignore[index]
-                "patch": batch["patch"][item_idx],  # type: ignore[index]
-                "tile_name": batch["tile_name"][item_idx],  # type: ignore[index]
-                "source_type": source_type,
-                "source_index": int(source_index),
-                "band": sample_band_name(batch, item_idx, band_idx, band_names) if band_idx >= 0 else "",
-                "band_index": int(band_idx) if band_idx >= 0 else "",
-                "x_local": _format_float(x, 6),
-                "y_local": _format_float(y, 6),
-                "x_parent": _format_float(float(x0) + float(x), 6),
-                "y_parent": _format_float(float(y0) + float(y), 6),
-                "ra_deg": _format_float(ra_deg, 10),
-                "dec_deg": _format_float(dec_deg, 10),
-                "ignored_by_mask": int(ignored),
-                "ordinary_ignore": int(ordinary_ignored),
-                "strict_center_only": int(strict_center_only),
-                "strict_ignore": int(strict_ignored),
-                "eval_excluded_by_mask": int(ignored),
-                "match_status": match_info.get("match_status", ""),
-                "matched_catalog": match_info.get("matched_catalog", ""),
-                "matched_source_id": match_info.get("matched_source_id", ""),
-                "matched_source_index": match_info.get("matched_source_index", ""),
-                "match_distance_pix": match_info.get("match_distance_pix", ""),
-                "match_distance_arcsec": match_info.get("match_distance_arcsec", ""),
-                "matched_x_local": _format_float(float(match_x), 6) if match_x != "" else "",
-                "matched_y_local": _format_float(float(match_y), 6) if match_y != "" else "",
-                "matched_x_parent": _format_float(float(x0) + float(match_x), 6) if match_x != "" else "",
-                "matched_y_parent": _format_float(float(y0) + float(match_y), 6) if match_y != "" else "",
-                "matched_ra_deg": _format_float(match_ra_deg, 10),
-                "matched_dec_deg": _format_float(match_dec_deg, 10),
-                "member_count": int(member_count),
-                "member_bands": member_bands,
-                "member_centers": json.dumps(member_centers) if member_centers else "",
-                "image_path": image_path,
-            }
-        )
-
-    def _batch_centers(batch: dict[str, object], item_idx: int, band_idx: int, key: str, band_key: str) -> np.ndarray:
-        if band_idx >= 0 and band_key in batch:
-            try:
-                return _as_numpy_centers(batch[band_key][item_idx][band_idx])  # type: ignore[index]
-            except Exception:
-                pass
-        if key in batch:
-            try:
-                return _as_numpy_centers(batch[key][item_idx])  # type: ignore[index]
-            except Exception:
-                pass
-        return np.zeros((0, 2), dtype=np.float32)
-
-    def _batch_ids(batch: dict[str, object], item_idx: int, band_idx: int) -> np.ndarray:
-        if band_idx >= 0 and "band_ids" in batch:
-            try:
-                return _as_numpy_ids(batch["band_ids"][item_idx][band_idx])  # type: ignore[index]
-            except Exception:
-                pass
-        if "ids" in batch:
-            try:
-                return _as_numpy_ids(batch["ids"][item_idx])  # type: ignore[index]
-            except Exception:
-                pass
-        return np.zeros((0,), dtype=np.int64)
-
-    def _batch_mask(batch: dict[str, object], item_idx: int, band_idx: int, key: str, band_key: str) -> np.ndarray | None:
-        if band_idx >= 0 and band_key in batch:
-            try:
-                return _as_numpy_mask(batch[band_key][item_idx, band_idx])  # type: ignore[index]
-            except Exception:
-                pass
-        if key in batch:
-            try:
-                return _as_numpy_mask(batch[key][item_idx])  # type: ignore[index]
-            except Exception:
-                pass
-        return None
-
-    def _match_infos_for_predictions(
-        batch: dict[str, object],
-        item_idx: int,
-        band_idx: int,
-        pred_xy: np.ndarray,
-    ) -> list[dict[str, object]]:
-        pred_xy = _as_numpy_centers(pred_xy)
-        scales = batch.get("pixel_scale_arcsec")
-        scale = scales[item_idx] if scales is not None else None
-        scale = float(scale) if scale is not None else float(pixel_scale_arcsec)
-        clean_xy = _batch_centers(batch, item_idx, band_idx, "centers", "band_centers")
-        ordinary_xy = _batch_centers(batch, item_idx, band_idx, "ignore_centers", "band_ignore_centers")
-        strict_center_xy = _batch_centers(
-            batch,
-            item_idx,
-            band_idx,
-            "strict_center_only_centers",
-            "band_strict_center_only_centers",
-        )
-        strict_ignore_xy = _batch_centers(batch, item_idx, band_idx, "strict_ignore_centers", "band_strict_ignore_centers")
-        ordinary_xy = np.unique(
-            np.concatenate([ordinary_xy, strict_ignore_xy], axis=0),
-            axis=0,
-        ).astype(np.float32)
-        clean_ids = _batch_ids(batch, item_idx, band_idx)
-        clean_mask = _batch_mask(batch, item_idx, band_idx, "clean_mask", "band_clean_mask")
-        background_mask = _batch_mask(batch, item_idx, band_idx, "background_mask", "band_background_mask")
-        clean_map, clean_dist = _greedy_point_mapping(pred_xy, clean_xy, match_radius)
-        unmatched = [idx for idx in range(len(pred_xy)) if idx not in clean_map]
-        if unmatched:
-            unmatched_xy = pred_xy[np.asarray(unmatched, dtype=np.int64)]
-            ordinary_rel_map, ordinary_rel_dist = _greedy_point_mapping(unmatched_xy, ordinary_xy, match_radius)
-            ordinary_map = {unmatched[rel_idx]: gt_idx for rel_idx, gt_idx in ordinary_rel_map.items()}
-            ordinary_dist = {unmatched[rel_idx]: dist for rel_idx, dist in ordinary_rel_dist.items()}
-        else:
-            ordinary_map = {}
-            ordinary_dist = {}
-
-        infos: list[dict[str, object]] = []
-        for pred_idx, xy in enumerate(pred_xy):
-            info: dict[str, object] = {
-                "match_status": "unmatched",
-                "matched_catalog": "",
-                "matched_source_id": "",
-                "matched_source_index": "",
-                "match_distance_pix": "",
-                "match_distance_arcsec": "",
-                "match_x_local": "",
-                "match_y_local": "",
-            }
-            if pred_idx in clean_map:
-                gt_idx = clean_map[pred_idx]
-                info["match_status"] = "clean_tp"
-                info["matched_catalog"] = "clean"
-                info["matched_source_index"] = int(gt_idx)
-                if gt_idx < len(clean_ids):
-                    info["matched_source_id"] = str(clean_ids[gt_idx])
-                info["match_distance_pix"] = _format_float(clean_dist[pred_idx], 6)
-                info["match_distance_arcsec"] = _format_float(clean_dist[pred_idx] * scale, 6)
-                info["match_x_local"] = float(clean_xy[gt_idx, 0])
-                info["match_y_local"] = float(clean_xy[gt_idx, 1])
-            elif pred_idx in ordinary_map:
-                gt_idx = ordinary_map[pred_idx]
-                info["match_status"] = "ordinary_ignore_tp"
-                info["matched_catalog"] = "ordinary_ignore"
-                info["matched_source_index"] = int(gt_idx)
-                info["match_distance_pix"] = _format_float(ordinary_dist[pred_idx], 6)
-                info["match_distance_arcsec"] = _format_float(ordinary_dist[pred_idx] * scale, 6)
-                info["match_x_local"] = float(ordinary_xy[gt_idx, 0])
-                info["match_y_local"] = float(ordinary_xy[gt_idx, 1])
-            elif _point_in_mask_np(clean_mask, xy[0], xy[1]) or _point_in_mask_np(background_mask, xy[0], xy[1]):
-                info["match_status"] = "fp_clean_background"
-            else:
-                info["match_status"] = "fp_outside_eval_region"
-            infos.append(info)
-        return infos
-
-    for batch in tqdm(loader, desc="eval-csv", leave=False, disable=not show_progress):
-        image = batch["image"].to(device=device, dtype=torch.float32, non_blocking=True)  # type: ignore[union-attr]
-        outputs = model_forward_with_batch_context(model, image, batch)
-        per_band_outputs = outputs["confidence"].ndim == 5
-        if per_band_outputs and use_ex_link_postprocess and hasattr(base_model, "EX"):
-            pred_list, components_all = detect_centers_with_ex_link(
-                base_model,
-                outputs,
-                threshold=threshold,
-                nms_radius=nms_radius,
-                confidence_score=confidence_score,
-                use_ordinal_expectation=use_ordinal_expectation,
-                debug_ordinal_expectation=debug_ordinal_expectation,
-                match_radius=match_radius,
-                candidate_count=en_candidate_count,
-                ex_threshold=ex_link_threshold,
-                center_refinement=center_refinement,
-                center_refinement_radius=center_refinement_radius,
-                use_en_postprocess=use_en_postprocess,
-                en_threshold=en_threshold,
-                band_pairs=ex_band_pairs,
-            )
-            for item_idx, pred_xy in enumerate(pred_list):
-                pred_arr = np.asarray(pred_xy, dtype=np.float32).reshape(-1, 2)
-                components = components_all[item_idx] if item_idx < len(components_all) else []
-                linked_band_indices: list[int] = []
-                for source_index in range(len(pred_arr)):
-                    component = components[source_index] if source_index < len(components) else {}
-                    members = component.get("members", []) if isinstance(component, dict) else []
-                    linked_band_indices.append(int(members[0][0]) if members else 0)
-                linked_match_infos = [
-                    _match_infos_for_predictions(batch, item_idx, band_idx, pred_arr[idx : idx + 1])[0]
-                    for idx, band_idx in enumerate(linked_band_indices)
-                ]
-                for source_index, xy in enumerate(pred_arr):
-                    component = components[source_index] if source_index < len(components) else {}
-                    members = component.get("members", []) if isinstance(component, dict) else []
-                    band_idx = int(members[0][0]) if members else 0
-                    member_centers = component.get("member_centers", "") if isinstance(component, dict) else ""
-                    member_band_names = []
-                    if isinstance(members, list):
-                        member_band_names = [_band_name(int(item[0]), band_names) for item in members]
-                    append_row(
-                        batch,
-                        item_idx,
-                        "linked",
-                        float(xy[0]),
-                        float(xy[1]),
-                        band_idx=band_idx,
-                        source_index=source_index,
-                        member_count=len(members) if members else 1,
-                        member_bands=",".join(member_band_names),
-                        member_centers=member_centers,
-                        match_info=linked_match_infos[source_index],
-                    )
-            continue
-
-        band_count = int(outputs["confidence"].shape[1]) if per_band_outputs else 0
-        if use_en_postprocess and hasattr(base_model, "EN"):
-            pred_list = detect_centers_with_en(
-                base_model,
-                outputs,
-                threshold=threshold,
-                nms_radius=nms_radius,
-                confidence_score=confidence_score,
-                use_ordinal_expectation=use_ordinal_expectation,
-                debug_ordinal_expectation=debug_ordinal_expectation,
-                match_radius=match_radius,
-                candidate_count=en_candidate_count,
-                en_threshold=en_threshold,
-                center_refinement=center_refinement,
-                center_refinement_radius=center_refinement_radius,
-            )
-        elif per_band_outputs:
-            pred_list = detect_centers(
-                _flat_per_band_outputs(outputs),
-                threshold=threshold,
-                nms_radius=nms_radius,
-                confidence_score=confidence_score,
-                use_ordinal_expectation=use_ordinal_expectation,
-                debug_ordinal_expectation=debug_ordinal_expectation,
-                center_refinement=center_refinement,
-                center_refinement_radius=center_refinement_radius,
-            )
-        else:
-            pred_list = detect_centers(
-                outputs,
-                threshold=threshold,
-                nms_radius=nms_radius,
-                confidence_score=confidence_score,
-                use_ordinal_expectation=use_ordinal_expectation,
-                debug_ordinal_expectation=debug_ordinal_expectation,
-                center_refinement=center_refinement,
-                center_refinement_radius=center_refinement_radius,
-            )
-
-        for list_idx, pred_xy in enumerate(pred_list):
-            item_idx = list_idx // band_count if band_count else list_idx
-            band_idx = list_idx % band_count if band_count else 0
-            source_type = "band" if band_count else "fused"
-            pred_arr = valid_predictions(pred_xy, batch, item_idx, band_idx)
-            match_infos = _match_infos_for_predictions(batch, item_idx, band_idx, pred_arr)
-            for source_index, xy in enumerate(pred_arr):
-                append_row(
-                    batch,
-                    item_idx,
-                    source_type,
-                    float(xy[0]),
-                    float(xy[1]),
-                    band_idx=band_idx,
-                    source_index=source_index,
-                    member_bands=sample_band_name(batch, item_idx, band_idx, band_names) if band_count else "",
-                    match_info=match_infos[source_index],
-                )
-
-    fieldnames = [
-        "source_id",
-        "record",
-        "tract",
-        "patch",
-        "tile_name",
-        "source_type",
-        "source_index",
-        "band",
-        "band_index",
-        "x_local",
-        "y_local",
-        "x_parent",
-        "y_parent",
-        "ra_deg",
-        "dec_deg",
-        "ignored_by_mask",
-        "ordinary_ignore",
-        "strict_center_only",
-        "strict_ignore",
-        "eval_excluded_by_mask",
-        "match_status",
-        "matched_catalog",
-        "matched_source_id",
-        "matched_source_index",
-        "match_distance_pix",
-        "match_distance_arcsec",
-        "matched_x_local",
-        "matched_y_local",
-        "matched_x_parent",
-        "matched_y_parent",
-        "matched_ra_deg",
-        "matched_dec_deg",
-        "member_count",
-        "member_bands",
-        "member_centers",
-        "image_path",
-    ]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-    return len(rows)
+def _log_training_wandb(run, payload, *, step: int, commit: bool | None = None) -> None:
+    # W&B resuming an existing run cannot replace already committed steps.
+    if run is not None and int(step) >= run.starting_step:
+        run.log(payload, step=int(step), commit=commit)
 
 
-def _write_linking_metrics_json(path: Path, det_metrics: dict[str, object], *, epoch: int | None = None) -> bool:
-    link_metrics = det_metrics.get("link_metrics")
-    if not isinstance(link_metrics, dict):
-        return False
-    payload: dict[str, object] = {
-        "epoch": epoch,
-        "link_metrics": link_metrics,
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return True
+def _finish_wandb_run(run, *, exit_code: int) -> None:
+    if run is None:
+        return
+    try:
+        run.finish(exit_code=exit_code)
+    except Exception as exc:
+        # In particular, a broken terminal must not mask a training exception.
+        with suppress(OSError):
+            print(f"WARNING: W&B finish failed: {type(exc).__name__}: {exc}", flush=True)
 
 
+def _lock_checkpoint_output(directory: Path, resume: Path | None):
+    """Prevent a new/forked run from overwriting a previous run's weights."""
+    directory.mkdir(parents=True, exist_ok=True)
+    lock = (directory / '.cellect-training.lock').open('a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        occupied = any((directory / name).exists() for name in ('best.pt', 'last.pt', 'run_config.json'))
+        occupied = occupied or any(directory.glob('epoch_*.pt'))
+        if occupied and (resume is None or resume.resolve().parent != directory.resolve()):
+            raise FileExistsError(f'Checkpoint output already belongs to a run: {directory}. '
+                                  'Choose a fresh --checkpoint-dir, or resume in place from this directory.')
+    except BaseException:
+        lock.close()
+        raise
+    return lock
 
-def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Train/evaluate AstroCELLECT2D on LSST/HSC FITS cutouts.")
-    parser.add_argument("--mode", choices=("train", "eval"), default="train")
-    parser.add_argument(
-        "--data-format",
-        choices=("legacy", "zarr"),
-        default="legacy",
-        help="Use legacy FITS/NPZ preprocessing or direct patch Zarr stores.",
-    )
-    parser.add_argument(
-        "--zarr-chunk-local-batches",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="In Zarr mode, batch samples from the same Zarr chunk and shuffle at chunk level.",
-    )
-    parser.add_argument(
-        "--zarr-worker-owned-chunks",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="In Zarr mode, shard chunks by DDP rank and DataLoader worker; each worker drains one chunk into batches.",
-    )
-    parser.add_argument(
-        "--zarr-shuffle-within-chunk",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="In Zarr chunk-local batching, shuffle sample order inside each chunk.",
-    )
-    parser.add_argument(
-        "--zarr-drop-last",
-        action="store_true",
-        help="Drop incomplete chunk-local batches in Zarr mode.",
-    )
-    parser.add_argument(
-        "--zarr-random-image-batches",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help=(
-            "In Zarr train/eval modes, use single-band image-level stores. "
-            "Batch size then means total images, not multi-band groups."
-        ),
-    )
-    parser.add_argument(
-        "--root",
-        default="~/segment-anything/lsst_pipeline/output/cutout_magnitude_experiment_grid",
-        help="Legacy root containing cutouts/reference_catalogs, or direct Zarr root when --data-format zarr.",
-    )
-    parser.add_argument("--reference-dir", default=None)
-    parser.add_argument('--hsc-zarr-root',default=None,
-        help='Optional HSC-only input collection/zarr root for independent image-level Zarr; combine with --space-zarr-root.')
-    parser.add_argument('--space-zarr-root',default=None,
-        help='Optional COSMOS/Abell input collection/zarr root. Explicit family roots replace --root discovery; originals are read directly.')
-    parser.add_argument("--cutout-dir", default=None)
-    parser.add_argument(
-        "--band-reference-root",
-        default=None,
-        help="Optional root containing per-band meas catalogs, e.g. catalog/HSC-I/meas-HSC-I-*.fits. "
-        "When set, each band uses its own catalog ids/centers for EX/EN training.",
-    )
-    parser.add_argument(
-        "--targets-dir",
-        default=None,
-        help="Optional directory containing precomputed <tile>.npz dense targets from astro_data_preprocessing.py.",
-    )
-    parser.add_argument("--detection-linking", action=argparse.BooleanOptionalAction, default=False,
-                        help="Enable legacy aligned multiband linking; disabled for independent image-level Zarr.")
-    parser.add_argument("--bands", nargs="+", default=("HSC-G", "HSC-R", "HSC-I"),
-                        help="Requested filters, or all for image-level Zarr metadata discovery.")
-    parser.add_argument("--fits-hdu", type=int, default=1)
-    parser.add_argument("--out-dir", default="./output/astro_cellect2d")
-    parser.add_argument("--checkpoint", default=None)
-    parser.add_argument('--resume', default=None, help='Full epoch-boundary resume; requires checkpoint training_state. Keep original total epochs and training recipe.')
-    parser.add_argument('--save-optimizer-state', action=argparse.BooleanOptionalAction, default=True,
-                        help='Include Adam, scheduler, per-rank RNG and completed-epoch progress in all checkpoints.')
-    parser.add_argument('--prediction-trace-script', default=None, help='External Python file exporting Recorder; disabled by default.')
-    parser.add_argument('--prediction-trace-probes', default=None, help='Prepared fixed-input JSON for the external Recorder.')
-    parser.add_argument('--prediction-trace-output', default=None)
-    parser.add_argument('--prediction-trace-epochs', nargs='+', type=int, default=[1,6,15,21,30])
-    parser.add_argument('--prediction-trace-start-step', type=int, default=1)
-    parser.add_argument('--prediction-trace-end-step', type=int, default=None)
-    parser.add_argument('--prediction-trace-interval', type=int, default=1)
-    parser.add_argument("--wandb-project", default="Astro_CELLECT2D_SAM")
-    parser.add_argument('--adam-state-log', action=argparse.BooleanOptionalAction, default=False,
-                        help='Log module-level Adam moments and adaptive update summaries to W&B and local JSONL.')
-    parser.add_argument('--adam-state-log-interval', type=int, default=100,
-                        help='Record Adam summaries every N optimizer updates (independent of world size).')
-    parser.add_argument('--gradient-debug', action=argparse.BooleanOptionalAction, default=False,
-                        help='Read-only per-dataset gradient norms/angles; separate W&B group=gradient_debug.')
-    parser.add_argument('--gradient-debug-interval', type=int, default=500, help='Probe every N optimizer updates.')
-    parser.add_argument('--gradient-debug-samples-per-dataset', type=int, default=2,
-                        help='Fixed training probes per dataset. 0 traverses every training record at each probe (expensive).')
-    parser.add_argument('--gradient-debug-batch-size', type=int, default=1, help='Probe microbatch size; independent of training batch size.')
-    parser.add_argument('--gradient-debug-probes', default=None,
-                        help='JSON config for fixed named/spatial probes and scene cohorts; also enables gradient debug.')
-    parser.add_argument('--gradient-debug-hang-timeout', type=float, default=120,
-                        help='Dump local Python stacks after this many seconds without phase progress during gradient-debug training; <=0 disables.')
-    parser.add_argument("--wandb-entity", default=None)
-    parser.add_argument("--wandb-run-name", default=None)
-    parser.add_argument(
-        "--wandb-mode",
-        choices=("online", "offline", "disabled"),
-        default="online",
-        help="Weights & Biases logging mode. Default is disabled to avoid blocking non-interactive DDP runs.",
-    )
-    parser.add_argument(
-        "--wandb-log-interval",
-        type=int,
-        default=50,
-        help="Log training losses/LR/prompt curriculum to wandb every N optimizer iterations. Set <=0 to disable iteration logs.",
-    )
-    parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--num-workers", type=int, default=0)
-    parser.add_argument('--loader-start-method', choices=('spawn','forkserver','fork'), default='spawn',
-                        help='DataLoader worker start method. spawn avoids inheriting CUDA/W&B threads and finalizers.')
-    parser.add_argument("--pin-memory", action="store_true", help="Enable pinned-memory DataLoader transfers to CUDA.")
-    parser.add_argument(
-        "--persistent-workers",
-        action="store_true",
-        help="Keep DataLoader worker processes alive across epochs. Only used when --num-workers > 0.",
-    )
-    parser.add_argument(
-        "--prefetch-factor",
-        type=int,
-        default=2,
-        help="DataLoader prefetch factor when --num-workers > 0.",
-    )
-    parser.add_argument(
-        "--debug-batch-start",
-        type=int,
-        default=-1,
-        help="Print detailed per-stage timing starting at this zero-based train batch index. Disabled when <0.",
-    )
-    parser.add_argument(
-        "--debug-batch-end",
-        type=int,
-        default=-1,
-        help="Last zero-based train batch index for --debug-batch-start timing. Defaults to the start batch.",
-    )
-    parser.add_argument(
-        "--debug-batch-all-ranks",
-        action="store_true",
-        help="Print --debug-batch-start timing from every DDP rank instead of rank 0 only.",
-    )
-    parser.add_argument(
-        "--mask-loss-interval",
-        type=int,
-        default=1,
-        help=(
-            "Compute SAM mask loss every N training iterations. Skipped iterations avoid forward_sam_masks. "
-            "The mask loss is multiplied by N on active iterations unless --no-mask-loss-interval-scale is set."
-        ),
-    )
-    parser.add_argument(
-        "--mask-loss-interval-scale",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Scale active intermittent mask-loss steps by --mask-loss-interval to preserve expected mask gradient size.",
-    )
-    parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--weight-decay", type=float, default=0.1)
-    parser.add_argument(
-        "--sam-encoder-lr",
-        type=float,
-        default=2e-5,
-        help="Peak learning rate for the SAM encoder when --model-variant sam_per_band.",
-    )
-    parser.add_argument(
-        "--sam-warmup-ratio",
-        type=float,
-        default=0.01,
-        help="Fraction of total optimizer iterations used for linear warmup in SAM fine-tuning.",
-    )
-    parser.add_argument(
-        "--sam-lr-drop-fractions",
-        type=float,
-        nargs="+",
-        default=(0.70, 0.90),
-        help="Fractions of total optimizer iterations where SAM fine-tuning LR is multiplied by --sam-lr-drop-gamma.",
-    )
-    parser.add_argument(
-        "--sam-lr-drop-gamma",
-        type=float,
-        default=0.1,
-        help="Multiplicative LR drop factor for SAM fine-tuning iteration schedule.",
-    )
-    parser.add_argument(
-        "--sam-lr-phase2-epoch",
-        type=int,
-        default=-1,
-        help=(
-            "For sam_per_band, override named group base LRs from this epoch onward. "
-            "Use with --sam-encoder-lr-after and/or --sam-head-lr-after. "
-            "LR=0 freezes that group by clearing gradients before optimizer.step()."
-        ),
-    )
-    parser.add_argument(
-        "--sam-encoder-lr-after",
-        type=float,
-        default=None,
-        help="Encoder base LR after --sam-lr-phase2-epoch. Omit to keep --sam-encoder-lr.",
-    )
-    parser.add_argument(
-        "--sam-head-lr-after",
-        type=float,
-        default=None,
-        help=(
-            "Proposal head base LR after --sam-lr-phase2-epoch. "
-            "This controls the CELLECT confidence/shape decoder, not the SAM mask decoder."
-        ),
-    )
-    parser.add_argument(
-        "--sam-decoder-lr-after",
-        type=float,
-        default=None,
-        help="SAM prompt/mask decoder base LR after --sam-lr-phase2-epoch. Omit to keep --lr.",
-    )
-    parser.add_argument(
-        "--sam-fused-adamw",
-        action="store_true",
-        help=(
-            "Use torch AdamW(fused=True) for SAM fine-tuning. Disabled by default because "
-            "mask-loss warmup uses a dynamic parameter graph."
-        ),
-    )
-    parser.add_argument(
-        "--sam-compile",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help=(
-            "Compile --model-variant sam_per_band with torch.compile after checkpoint loading. "
-            "Saved checkpoints still use the original uncompiled module state_dict."
-        ),
-    )
-    parser.add_argument("--sam-compile-backend", default="inductor", help="torch.compile backend for --sam-compile.")
-    parser.add_argument(
-        "--sam-compile-mode",
-        choices=("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"),
-        default="default",
-        help="torch.compile mode for --sam-compile.",
-    )
-    parser.add_argument(
-        "--sam-compile-fullgraph",
-        action="store_true",
-        help="Pass fullgraph=True to torch.compile for --sam-compile. Default allows graph breaks.",
-    )
-    parser.add_argument(
-        "--sam-compile-mask-decoder",
-        action="store_true",
-        help=(
-            "Also compile SAM prompt_encoder and mask_decoder modules used by forward_sam_masks in mask loss. "
-            "Uses the same backend/mode/fullgraph settings as --sam-compile."
-        ),
-    )
-    parser.add_argument("--base-channels", type=int, default=32)
-    parser.add_argument("--embedding-dim", type=int, default=64)
-    parser.add_argument(
-        "--seg-classes",
-        type=int,
-        default=2,
-        help="Number of segmentation logits in the model. New PU training uses 2; set 3 only for old checkpoints.",
-    )
-    parser.add_argument(
-        "--model-variant",
-        choices=("auto", "fused", "per_band", "fused_encoder", "sam_per_band"),
-        default="auto",
-        help="fused treats bands as channels and outputs one map. per_band runs one shared single-band backbone per band. "
-        "fused_encoder runs one multi-band encoder and lightweight per-band heads for EX/EN. "
-        "sam_per_band uses the SAM image encoder plus CELLECT-style dense decoder. "
-        "auto uses fused_encoder for multi-band data or when EN is enabled.",
-    )
-    parser.add_argument("--sam-model-type", choices=("vit_b", "vit_l", "vit_h"), default="vit_b")
-    parser.add_argument('--proposal-mode',choices=('ordinal','heatmap'),default=None,
-        help='Default ordinal; inferred from a heatmap checkpoint when omitted.')
-    parser.add_argument('--heatmap-loss',choices=('soft_bce','focal'),default='soft_bce')
-    parser.add_argument('--image-fusion','--heatmap-image-fusion',dest='heatmap_image_fusion',
-        action=argparse.BooleanOptionalAction,default=None,
-        help='Fuse shallow image features into the SAM source decoder for ordinal or heatmap proposals; inferred from checkpoints when omitted.')
-    parser.add_argument('--heatmap-sigma-mode',choices=('fixed','psf-ee'),default='fixed')
-    parser.add_argument('--heatmap-sigma',type=float,default=1.5)
-    parser.add_argument('--heatmap-sigma-min',type=float,default=2/3)
-    parser.add_argument('--heatmap-sigma-max',type=float,default=8/3)
-    parser.add_argument('--heatmap-boundary-tolerance',type=float,default=.05)
-    parser.add_argument('--heatmap-psf-ee-root',default='')
-    parser.add_argument('--offset-center-size',type=int,default=5)
-    parser.add_argument('--offset-loss-weight',type=float,default=1.)
-    parser.add_argument(
-        "--sam-checkpoint",
-        default=None,
-        help="Official SAM checkpoint for --model-variant sam_per_band. This is separate from --checkpoint.",
-    )
-    parser.add_argument(
-        "--sam-dynamic-image-size",
-        action="store_true",
-        help=(
-            "For sam_per_band inputs up to 512x512, pad only to the nearest patch-size multiple and "
-            "dynamically size image/prompt positional encodings and SAM mask outputs. Disabled by default, "
-            "which preserves fixed 512x512 SAM padding."
-        ),
-    )
-    parser.add_argument(
-        "--disable-sam-cen",
-        action="store_true",
-        help="Disable the CELLECT-style CEN confidence module in --model-variant sam_per_band.",
-    )
-    parser.add_argument(
-        "--sam-decoder-film",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help=(
-            "Enable zero-initialized decoder FiLM for denoised samples. Coadd/noisy remain on the identity path. "
-            "When omitted, this is inferred from --checkpoint and otherwise disabled."
-        ),
-    )
-    parser.add_argument(
-        "--sam-encoder-style-prompt",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help=(
-            "Enable image-routed raw/processed prompts in SAM ViT-B blocks 2, 5, and 8. "
-            "The router uses image content at inference; dataset labels are only an auxiliary training target."
-        ),
-    )
-    parser.add_argument("--style-prompt-dim", type=int, default=32)
-    parser.add_argument('--sam-prompt-ir',action=argparse.BooleanOptionalAction,default=None,
-        help='Enable random-initialized, image-conditioned multiscale PromptIR in the source decoder; inferred from checkpoint when omitted.')
-    parser.add_argument('--sam-prompt-ir-stages',nargs='+',default=None,
-        choices=('neck','stem','up1','up2','up3','up4','refine'),
-        help='Default: stem up1 up2. neck adapts only the source-side neck output, not SAM mask embeddings.')
-    parser.add_argument('--sam-prompt-ir-components',type=int,default=None)
-    parser.add_argument('--sam-prompt-ir-dim',type=int,default=None)
-    parser.add_argument('--sam-prompt-ir-size',type=int,default=None)
-    parser.add_argument('--sam-prompt-ir-image-conditioning',action=argparse.BooleanOptionalAction,default=None,
-        help='Route prompts jointly from decoder and same-scale shallow image features; on for new PromptIR, inferred for checkpoints. No spatial skip.')
-    parser.add_argument('--sam-prompt-ir-image-channels',type=int,default=None,
-        help='Base width of the shallow image-condition CNN, default 16.')
-    parser.add_argument('--sam-prompt-ir-scale',type=float,default=None,
-        help='Initial nonzero residual scale, default 0.1; learned afterwards.')
-    parser.add_argument('--sam-prompt-ir-lr',type=float,default=None,
-        help='Independent PromptIR peak LR; default 5*max(--lr,--sam-encoder-lr). Uses the same warmup/decay schedule.')
-    parser.add_argument("--style-adapter-dim", type=int, default=32)
-    parser.add_argument("--style-router-temperature", type=float, default=1.0)
-    parser.add_argument(
-        "--style-router-loss-weight",
-        type=float,
-        default=0.1,
-        help="Balanced denoised-vs-non-denoised auxiliary router loss; effective only with encoder style prompts.",
-    )
-    parser.add_argument(
-        "--single-band-detector",
-        action="store_true",
-        help=(
-            "Run all requested bands through one shared 1-channel detector as independent samples, while keeping "
-            "per-band outputs and metrics. This forces --model-variant per_band and disables EX/linking."
-        ),
-    )
-    parser.add_argument("--max-records", type=int, default=None)
-    parser.add_argument(
-        "--dataset-sources",
-        nargs="*",
-        default=("coadd", "denoised"),
-        help=(
-            "Dataset image variants to load when --root contains multiple variant trees. "
-            "Use coadd denoised noisy, or all. Default: coadd denoised."
-        ),
-    )
-    parser.add_argument(
-        "--train-dataset-sources",
-        nargs="*",
-        default=(),
-        help="Optional train-only override for --dataset-sources.",
-    )
-    parser.add_argument(
-        "--val-dataset-sources",
-        nargs="*",
-        default=(),
-        help="Optional validation-only override for --dataset-sources.",
-    )
-    parser.add_argument(
-        "--eval-dataset-sources",
-        nargs="*",
-        default=(),
-        help="Optional eval-only override for --dataset-sources.",
-    )
-    parser.add_argument(
-        "--train-patches",
-        nargs="*",
-        default=(),
-        help=(
-            "Restrict --mode train training records to patches or source-qualified patches, "
-            "e.g. 0,0 9813/0,0 denoised:0,0 noisy:9813/6,1. "
-            "Append @group_02 to keep one explicit variant group, or @random to choose one "
-            "group per selector using --seed, e.g. denoised:3,4@group_02 or denoised:3,4@random."
-        ),
-    )
-    parser.add_argument(
-        "--train-patches-file",
-        default=None,
-        help=(
-            "Optional text file with one train selector per line. Lines may use 0,0, 9813/0,0, "
-            "denoised:0,0, denoised:0,0@group_02, or denoised:0,0@random; # comments are ignored."
-        ),
-    )
-    parser.add_argument(
-        "--val-patches",
-        nargs="*",
-        default=(),
-        help=(
-            "Restrict --mode train validation records to patches or source-qualified patches, "
-            "e.g. 6,1, denoised:9813/6,1, or noisy:6,1@group_03."
-        ),
-    )
-    parser.add_argument(
-        "--val-patches-file",
-        default=None,
-        help=(
-            "Optional text file with one validation selector per line. Lines may use 6,1, 9813/6,1, "
-            "noisy:6,1, noisy:6,1@group_03, or noisy:6,1@random; # comments are ignored."
-        ),
-    )
-    parser.add_argument(
-        "--eval-patches",
-        nargs="*",
-        default=(),
-        help=(
-            "Restrict --mode eval to specific patches. Accepts 8,8, 9813/8,8, "
-            "denoised:8,8, denoised:8,8@group_01, or denoised:8,8@random."
-        ),
-    )
-    parser.add_argument(
-        "--eval-patches-file",
-        default=None,
-        help=(
-            "Optional text file with one eval selector per line. Lines may use 8,8, 9813/8,8, "
-            "denoised:8,8, denoised:8,8@group_01, or denoised:8,8@random; # comments are ignored."
-        ),
-    )
-    parser.add_argument("--val-fraction", type=float, default=0.15)
-    parser.add_argument(
-        "--fixed-val-names",
-        nargs="*",
-        default=("sam_x18204_y20924",),
-        help="Tile names that must be placed in the validation set. Default keeps the SAM comparison cutout in validation.",
-    )
-    parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--ellipse-sigma", type=float, default=1.0) # Important: We use the relatively large kron aperture in our latest setting, so sigma should be set to 1.0 instead of 2.0
-    parser.add_argument("--core-radius", type=int, default=2)
-    parser.add_argument(
-        "--shape-source",
-        choices=("kron", "sdss", "circular_kron"),
-        default="kron",
-        help="Pseudo-mask ellipse source: Kron radius plus moment axis ratio, pure Sdss moments, or circular Kron.",
-    )
-    parser.add_argument(
-        "--source-filter",
-        choices=("nchild0", "all", "parent", "leaf_child"),
-        default="nchild0",
-        help="Catalog rows used as center/embedding/eval GT. Default is deblend_nChild==0 leaf sources.",
-    )
-    parser.add_argument(
-        "--noncoadd-snr-filter",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help=(
-            "Debug fallback: for noisy/denoised datasets, classify clean GT online by raw-image ap2 annulus SNR. "
-            "Default is off because data_preprocessing.sh now writes these targets offline."
-        ),
-    )
-    parser.add_argument("--noncoadd-snr-ignore-thresh", type=float, default=2.0, help="Non-coadd GT below this SNR is moved to ignore.")
-    parser.add_argument("--noncoadd-snr-center-only-thresh", type=float, default=3.0, help="Non-coadd GT in [ignore, this) SNR is center-only/low-shape-weight; >= this is normal clean GT.")
-    parser.add_argument("--noncoadd-snr-ap-radius", type=float, default=6.0, help="Aperture radius in pixels for non-coadd GT visibility SNR.")
-    parser.add_argument("--noncoadd-snr-annulus-r-in", type=float, default=10.0, help="Inner annulus radius in pixels for non-coadd GT visibility SNR.")
-    parser.add_argument("--noncoadd-snr-annulus-r-out", type=float, default=15.0, help="Outer annulus radius in pixels for non-coadd GT visibility SNR.")
-    parser.add_argument(
-        "--noncoadd-snr-annulus-exclude-radius",
-        type=float,
-        default=6.0,
-        help="Exclude pixels within this radius of any clean source center from online non-coadd SNR annuli. Use <=0 to disable.",
-    )
-    parser.add_argument("--confidence-threshold", type=float, default=2.0)
-    parser.add_argument(
-        "--nms-radius",
-        type=int,
-        default=1,
-        help="Local-max suppression radius. CELLECT uses kernel_size=3, equivalent to radius=1.",
-    )
-    parser.add_argument(
-        "--confidence-score",
-        choices=("cellect", "raw", "ordinal_prob", "ordinal_expectation", "heatmap"),
-        default="cellect",
-        help="Score used for center detection. cellect applies DK1 smoothing plus kernel_size=3 local-max logic from CELLECT.",
-    )
-    parser.add_argument(
-        "--use-ordinal-expectation",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Override center detection to use ordinal expectation with a fixed threshold of 2.0 and local-max suppression on that score map.",
-    )
-    parser.add_argument(
-        "--debug-ordinal-expectation",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Add ordinal-expectation candidate maps to astro_train_ops detection debug outputs.",
-    )
-    parser.add_argument(
-        "--debug-detection-metrics",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Collect candidate-stage debug histograms and retention metrics during detection eval. Disabled by default to avoid extra peak-map work.",
-    )
-    parser.add_argument(
-        "--center-refinement",
-        choices=("integer", "softargmax"),
-        default="integer",
-        help="Post-process detected peaks. integer preserves old pixel-grid centers; softargmax returns sub-pixel x/y centers.",
-    )
-    parser.add_argument(
-        "--center-refinement-radius",
-        type=int,
-        default=1,
-        help="Radius of the score-map window used by --center-refinement softargmax.",
-    )
-    parser.add_argument(
-        "--eval-sources-csv",
-        default=None,
-        help="Path for per-source eval detections with pixel and RA/Dec columns. Default: <out-dir>/eval_sources.csv.",
-    )
-    parser.add_argument(
-        "--linking-metrics-json",
-        default=None,
-        help="Path for detection-stage adjacent-band linking metrics in --mode eval. Default: <out-dir>/linking_metrics.json.",
-    )
-    parser.add_argument(
-        "--no-eval-sources-csv",
-        action="store_true",
-        help="Disable writing the per-source CSV in --mode eval.",
-    )
-    parser.add_argument("--center-tolerance-arcsec", type=float, default=0.5)
-    parser.add_argument("--pixel-scale-arcsec", type=float, default=0.168)
-    parser.add_argument(
-        "--match-radius",
-        type=float,
-        default=None,
-        help="Center matching radius in pixels. Defaults to center_tolerance_arcsec / pixel_scale_arcsec.",
-    )
-    # Shut down the time consuming center loss by default since confidence map supervision is usually sufficient for good center detection, and the center loss can be a significant bottleneck when training with many small sources.
-    parser.add_argument("--center-loss-weight", type=float, default=0.0)
-    parser.add_argument(
-        "--segmentation-class-weights",
-        type=float,
-        nargs="+",
-        default=(1.0, 32.0),
-        help="Binary PU segmentation class weights: background foreground. "
-        "If three values are supplied for an old command, the third core-class weight is ignored.",
-    )
-    parser.add_argument(
-        "--seg-loss-weight",
-        type=float,
-        default=None,
-        help="Outer weight for segmentation loss. Defaults to 1.0 normally and 0.0 with --detection-only.",
-    )
-    parser.add_argument(
-        "--seg-loss-stride",
-        type=int,
-        default=1,
-        help="Compute segmentation loss on an avg/max-pooled grid with this stride. "
-        "Use 2 or 4 when segmentation is only a light regularizer for detector training.",
-    )
-    parser.add_argument(
-        "--confidence-loss-weight",
-        type=float,
-        default=1.0,
-        help="Outer weight for dense confidence loss. Proposal freezing sets this to 0 after the configured epoch.",
-    )
-    parser.add_argument("--confidence-pos-weight", type=float, default=32.0)
-    parser.add_argument(
-        "--confidence-loss-mode",
-        choices=("ordinal_legacy", "ce_hard"),
-        default="ordinal_legacy",
-        help="Dense confidence loss. ordinal_legacy keeps the CELLECT ordinal loss; ce_hard uses weighted 5-class CE.",
-    )
-    parser.add_argument(
-        "--confidence-ce-weights",
-        type=float,
-        nargs=5,
-        default=(1.0, 4.0, 8.0, 16.0, 32.0),
-        metavar=("W0", "W1", "W2", "W3", "W4"),
-        help="Class weights for --confidence-loss-mode ce_hard, ordered by confidence level 0..4.",
-    )
-    parser.add_argument(
-        "--confidence-cumulative-weight",
-        type=float,
-        default=0.0,
-        help="Add this weight times cumulative ordinal BCE to ce_hard; 0 keeps the original CE.",
-    )
-    parser.add_argument(
-        "--small-shape-loss-weight",
-        type=float,
-        default=0.0,
-        help=(
-            "Weight for an epoch-0 dense loss that suppresses high ordinal confidence "
-            "for tiny predicted shapes in ignore/non-clean regions. Default disables it."
-        ),
-    )
-    parser.add_argument("--small-shape-area-min", type=float, default=20.0)
-    parser.add_argument("--small-shape-area-tau", type=float, default=5.0)
-    parser.add_argument("--small-shape-ordinal-threshold", type=float, default=2.0)
-    parser.add_argument(
-        "--small-shape-scope",
-        choices=("ignore", "non_clean", "unweighted"),
-        default="ignore",
-        help="Region where the small-shape ordinal suppression loss is applied.",
-    )
-    parser.add_argument("--shape-loss-weight", type=float, default=1.0)
-    parser.add_argument(
-        "--shape-loss-mode",
-        choices=("source_center", "dense_pixel"),
-        default="source_center",
-        help=(
-            "source_center averages a configurable center neighborhood per source, then averages sources; "
-            "dense_pixel reproduces the legacy ellipse-pixel-weighted loss."
-        ),
-    )
-    parser.add_argument(
-        "--shape-center-size",
-        type=int,
-        default=3,
-        help="Positive odd side length of the per-source shape supervision core, normally 3 or 5.",
-    )
-    parser.add_argument(
-        "--shape-geometry-loss",
-        choices=("legacy_area_ratio", "log_spd"),
-        default="legacy_area_ratio",
-        help=(
-            "Per-location ellipse geometry loss. log_spd uses a matrix-free FP32 Log-Euclidean distance "
-            "between ellipse covariance matrices; legacy_area_ratio preserves the previous loss."
-        ),
-    )
-    parser.add_argument(
-        "--shape-angle-weight",
-        type=float,
-        default=4.0,
-        help=(
-            "Weight for the legacy angular loss 1-cos(2*delta theta). "
-            "Ignored by --shape-geometry-loss log_spd."
-        ),
-    )
-    parser.add_argument(
-        "--freeze-proposal-after-epochs",
-        type=int,
-        default=-1,
-        help=(
-            "For sam_per_band, freeze confidence/shape/CEN proposal heads after this many epochs "
-            "and set confidence/shape/center losses to 0. Example: 20 trains epochs 0-19 normally."
-        ),
-    )
-    parser.add_argument(
-        "--mask-loss-weight",
-        type=float,
-        default=0.0,
-        help="Outer weight for SAM prompt mask-decoder loss. Set >0 to train point+box prompted masks.",
-    )
-    parser.add_argument(
-        "--mask-loss-warmup-epochs",
-        type=int,
-        default=0,
-        help=(
-            "Disable SAM mask loss for the first N epochs, then enable --mask-loss-weight. "
-            "N=5 disables epochs 0-4 and enables mask loss from epoch 5."
-        ),
-    )
-    parser.add_argument("--mask-dice-weight", type=float, default=1.0,
-                        help="Dice on labelled instances only, restricted to positive mask and trusted sky.")
-    parser.add_argument("--mask-bce-weight", type=float, default=1.0,
-                        help="Balanced positive-mask / trusted SExtractor-sky BCE; unknown pixels excluded.")
-    parser.add_argument("--mask-supervision-weight", type=float, default=0.2,
-                        help="Additional BCE/Dice multiplier; instance reliability (normally 0.25) is retained.")
-    parser.add_argument("--mask-outside-kron-scale", type=float, default=1.5,
-                        help="Kron semi-axis multiplier for outside penalty only; does not resize prompt boxes.")
-    parser.add_argument("--mask-centroid-weight", type=float, default=0.03)
-    parser.add_argument('--mask-moment-weight',type=float,default=.3,
-                        help='Normalized central-moment ellipticity loss; HSC clean/isolated-bright weak prior, labelled JWST GT moments. 0 disables.')
-    parser.add_argument('--mask-moment-match-radius',type=float,default=3.,
-                        help='Native-pixel radius for unique predicted-prompt/catalog association; GT prompts use exact IDs.')
-    parser.add_argument('--mask-hsc-area-ratio-lower',type=float,default=.25,
-                        help='HSC-only lower mask/Kron area soft bound; other datasets retain --mask-area-ratio-lower.')
-    parser.add_argument('--mask-hsc-area-ratio-upper',type=float,default=2.,
-                        help='HSC-only upper mask/Kron area soft bound.')
-    parser.add_argument("--mask-outside-weight", type=float, default=0.5)
-    parser.add_argument("--mask-min-area-weight", type=float, default=0.1)
-    parser.add_argument("--mask-max-area-weight", type=float, default=0.1)
-    parser.add_argument("--mask-pred-iou-weight", type=float, default=0.1,
-                        help="MSE calibration of every candidate's predicted IoU to its detached GT IoU; labelled instances only.")
-    parser.add_argument("--mask-stability-weight", type=float, default=0.1)
-    parser.add_argument("--mask-unmatched-prompt-weight", type=float, default=0.2)
-    parser.add_argument("--center-only-shape-factor", type=float, default=0.2)
-    parser.add_argument("--mask-min-area-px", type=float, default=15.0)
-    parser.add_argument(
-        "--mask-area-ratio-lower",
-        type=float,
-        default=0.05,
-        help="Lower bound for mask_area / prompted_shape_area used by mask area ratio loss.",
-    )
-    parser.add_argument(
-        "--mask-area-ratio-upper",
-        type=float,
-        default=2.0,
-        help="Upper bound for mask_area / prompted_shape_area used by mask area ratio loss.",
-    )
-    parser.add_argument("--mask-max-area-ratio", type=float, default=0.5)
-    parser.add_argument("--mask-pred-iou-thresh", type=float, default=0.8,
-                        help="Legacy compatibility argument; unused by GT-IoU calibration training.")
-    parser.add_argument("--mask-stability-score-thresh", type=float, default=0.95)
-    parser.add_argument("--mask-stability-score-offset", type=float, default=1.0)
-    parser.add_argument("--mask-stability-temperature", type=float, default=10.0)
-    parser.add_argument("--mask-prompt-gt-epochs", type=int, default=5)
-    parser.add_argument("--mask-prompt-pred-epoch", type=int, default=30)
-    parser.add_argument("--mask-prompt-center-only", action="store_true", help="Use center-only prompts for SAM mask loss instead of center + bbox prompts for greater flexibility.")
-    parser.add_argument(
-        "--mask-max-gt-per-sample",
-        type=int,
-        default=128,
-        help="Total per-image prompt budget in GT phase; labelled instances are mandatory and may exceed it. <=0 is unlimited.",
-    )
-    parser.add_argument(
-        "--mask-max-pred-per-sample",
-        type=int,
-        default=128,
-        help="Total per-image prompt budget in predicted phase; labelled GT instances remain mandatory. <=0 is unlimited.",
-    )
-    parser.add_argument("--mask-prompt-chunk-size", type=int, default=128)
-    parser.add_argument(
-        "--mask-selection",
-        choices=("pred_iou", "loss"),
-        default="pred_iou",
-        help=(
-            "How to choose among SAM multimask outputs during mask loss. "
-            "pred_iou keeps SAM's highest predicted-IoU mask; loss picks the mask with the lowest current mask loss."
-        ),
-    )
-    parser.add_argument(
-        "--disable-mask-multimask",
-        action="store_true",
-        help="Use SAM's single-mask output for mask loss instead of best-of-three multimask supervision.",
-    )
-    parser.add_argument("--triplet-outer-weight", type=float, default=10.0)
-    parser.add_argument("--enable-triplet", action="store_true")
-    parser.add_argument(
-        "--triplet-max-sources-per-group",
-        type=int,
-        default=256,
-        help="Maximum unique source IDs per image/group used by hard triplet mining. "
-        "Set <=0 to use all sources. Dense losses and EX/EN losses are unchanged."
-        "IMPORTANT: Sampled based on tile/group even when --triplet-negative-scope is batch.",
-    )
-    parser.add_argument(
-        "--triplet-negative-scope",
-        choices=("tile", "batch"),
-        default="batch",
-        help="Hard-triplet negative mining scope. batch uses all selected sources in the local batch as negatives; "
-        "tile keeps the previous behavior and only mines negatives inside each cutout.",
-    )
-    parser.add_argument(
-        "--disable-ex-loss",
-        action="store_true",
-        help="Disable EX cross-band classification loss. By default EX is trained for per_band multi-band runs.",
-    )
-    parser.add_argument(
-        "--detection-only",
-        action="store_true",
-        help="Train dense detection only: disable segmentation loss, shape loss, EX loss/linking, while leaving confidence and optional EN active.",
-    )
-    parser.add_argument(
-        "--ex-core-band",
-        default="HSC-I",
-        help="Core band used only when --ex-band-pairs core is set. Short names like I are accepted.",
-    )
-    parser.add_argument(
-        "--ex-band-pairs",
-        nargs="*",
-        default=None,
-        help="Directed EX training pairs such as HSC-I:HSC-G HSC-I:HSC-R. "
-        "Default uses adjacent bidirectional wavelength pairs in --bands order; use 'all' for all directed pairs "
-        "or 'core' for the legacy --ex-core-band -> all-other-bands pattern.",
-    )
-    parser.add_argument(
-        "--enable-en-loss",
-        action="store_true",
-        help="Train EN same-band duplicate/none-of-above classification loss. Useful for single-band duplicate suppression too.",
-    )
-    parser.add_argument(
-        "--use-en-postprocess",
-        action="store_true",
-        help="Apply CELLECT-style EN same-band deduplication after detect_centers during evaluation/inference.",
-    )
-    parser.add_argument("--en-postprocess-threshold", type=float, default=0.6)
-    parser.add_argument(
-        "--use-ex-link-postprocess",
-        action="store_true",
-        help="Apply CELLECT-style EX cross-band linking after per-band center detection. "
-        "When enabled, detection metrics are object-level instead of band-level.",
-    )
-    parser.add_argument("--ex-link-threshold", type=float, default=0.5)
-    parser.add_argument(
-        "--detect-every",
-        type=int,
-        default=5,
-        help="During training, run full validation detection every N epochs using the validation forward pass. "
-        "Set <=0 to disable train-time detection.",
-    )
-    parser.add_argument(
-        "--train-detect-ex-link",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Include EX linking and link_metrics in train-time periodic detection when the model supports EX.",
-    )
-    parser.add_argument(
-        "--ignore-mask-during-detection",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Keep legacy compatibility flag. Strict masks are treated as low-weight center-only sources, not excluded detections.",
-    )
-    parser.add_argument(
-        "--enable-pu-self-training",
-        action="store_true",
-        help="Every --pu-self-train-every epochs, run best.pt on the train set and add high-confidence unmatched detections as specially marked pseudo labels.",
-    )
-    parser.add_argument("--pu-self-train-every", type=int, default=5)
-    parser.add_argument("--pu-pseudo-score-percentile-start", type=float, default=99.0)
-    parser.add_argument("--pu-pseudo-score-percentile-end", type=float, default=60.0)
-    parser.add_argument("--pu-pseudo-clean-iou-threshold", type=float, default=0.33)
-    parser.add_argument("--pu-pseudo-axis-ratio-min", type=float, default=0.1)
-    parser.add_argument("--pu-pseudo-conf-weight", type=float, default=0.35)
-    parser.add_argument("--pu-pseudo-seg-weight", type=float, default=0.25)
-    parser.add_argument("--pu-pseudo-shape-weight", type=float, default=0.15)
-    parser.add_argument("--pu-pseudo-max-per-record-band", type=int, default=512)
-    parser.add_argument("--matcher-candidate-count", type=int, default=5)
-    parser.add_argument(
-        "--matcher-max-anchors-per-band",
-        type=int,
-        default=128,
-        help="Maximum source anchors per batch item and band for EX/EN classification loss. "
-        "Set <=0 to use all anchors.",
-    )
-    parser.add_argument("--matcher-outer-weight", type=float, default=10.0)
-    parser.add_argument(
-        "--image-cache-dir",
-        default=None,
-        help="Optional directory for zscale-preprocessed CHW tensors. Multi-patch caches keep <tract>/<patch>/cutouts.",
-    )
-    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument(
-        "--amp",
-        choices=("off", "bf16"),
-        default="bf16",
-        help="Automatic mixed precision mode. bf16 is recommended on A800/Hopper/Ampere GPUs.",
-    )
-    parser.add_argument(
-        "--disable-tf32",
-        action="store_true",
-        help="Disable TF32 matmul/cuDNN acceleration on CUDA devices.",
-    )
-    parser.add_argument(
-        "--ddp",
-        action="store_true",
-        help="Enable DistributedDataParallel. Also auto-enables when launched with torchrun WORLD_SIZE>1.",
-    )
-    parser.add_argument(
-        "--dist-backend",
-        choices=("auto", "nccl", "gloo"),
-        default="auto",
-        help="Distributed backend. auto uses nccl for CUDA and gloo for CPU.",
-    )
-    parser.add_argument(
-        "--ddp-timeout-minutes",
-        type=float,
-        default=60.0,
-        help="Process-group timeout for long rank0-only work such as full validation detection or PU pseudo-label generation.",
-    )
-    parser.add_argument(
-        "--ddp-static-graph",
-        choices=("auto", "on", "off"),
-        default="auto",
-        help=(
-            "DDP static_graph mode. auto keeps static graph except when SAM mask-loss warmup "
-            "changes which parameters are used."
-        ),
-    )
-    parser.add_argument(
-        "--ddp-find-unused-parameters",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Explicitly enable/disable unused-parameter search independently of static_graph. When omitted, enables it if static graph is disabled.",
-    )
-    parser.add_argument(
-        "--ddp-progress-step-mode",
-        choices=("global", "rank"),
-        default="global",
-        help=(
-            "DDP tqdm/W&B x-axis convention. global advances by world_size per synchronized iteration; "
-            "rank restores the original per-rank step count. This does not affect optimization or scheduling."
-        ),
-    )
-    parser.add_argument(
-        "--patch-val",
-        action="store_true",
-        help="Split training and validation by random patch instead of random cutout. This is a coarser split that may better reflect generalization to new sky areas, but results in higher variance.",
-    )
-    parser.add_argument("--dist-url", default="env://", help="Distributed init method, normally env:// for torchrun.")
-    parser.add_argument("--local-rank", type=int, default=0, help="Local rank fallback when LOCAL_RANK is not set.")
-    parser.add_argument("--ckpt-interval", type=int, default=-1, help="Epoch interval for saving checkpoints. Set <=0 to disable intermediate checkpoints.")
-    return parser
+
+def _checkpoint_output_directory(args, out_dir: Path) -> Path:
+    if args.checkpoint_dir:
+        return _expand_path(args.checkpoint_dir)
+    root = _expand_path(os.environ.get('CELLECT_CHECKPOINT_ROOT', '/data/czh23/ckpts'))
+    if args.mode == 'train' and not out_dir.resolve().is_relative_to(root.resolve()):
+        name = args.wandb_run_name or out_dir.name
+        if Path(name).name != name or name in ('', '.', '..'):
+            raise ValueError('Set --checkpoint-dir explicitly for a non-filename run name')
+        return root / name
+    return out_dir
 
 
 def main() -> None:
-    args = build_arg_parser().parse_args()
-    if not np.isfinite(args.confidence_cumulative_weight) or args.confidence_cumulative_weight < 0:
-        raise ValueError('--confidence-cumulative-weight must be finite and nonnegative')
-    if args.resume:
-        if args.mode != 'train': raise ValueError('--resume requires training mode')
-        if args.checkpoint and Path(args.checkpoint).resolve() != Path(args.resume).resolve():
-            raise ValueError('--resume and --checkpoint must identify the same file')
-        args.checkpoint = args.resume
-        args.save_optimizer_state = True
-    if args.prediction_trace_script and not args.prediction_trace_probes:
-        raise ValueError('--prediction-trace-script requires --prediction-trace-probes')
-    if any(e < 1 for e in args.prediction_trace_epochs):
-        raise ValueError('Prediction trace epochs are one-based positive integers')
+    args = _parse_training_args()
+    validate_training_args(args)
     scaling_summary = None
     if int(os.environ.get('RANK', '0')) == 0:
         if args.data_format == 'zarr':
@@ -1592,104 +277,39 @@ def main() -> None:
                 space_root=args.space_zarr_root, bands=args.bands, image_level=args.zarr_random_image_batches)
         else:
             print('[scaling] Training input=legacy FITS; scaling=astro_zscale_preprocess (not Zarr RGB)', flush=True)
-    if not np.isfinite(args.mask_moment_weight) or args.mask_moment_weight<0:
-        raise ValueError('--mask-moment-weight must be finite and nonnegative')
-    if not np.isfinite(args.mask_moment_match_radius) or args.mask_moment_match_radius<=0:
-        raise ValueError('--mask-moment-match-radius must be positive')
-    if not (0<args.mask_hsc_area_ratio_lower<args.mask_hsc_area_ratio_upper
-            and np.isfinite(args.mask_hsc_area_ratio_upper)):
-        raise ValueError('HSC mask area bounds require 0 < lower < upper < infinity')
-    if (args.hsc_zarr_root or args.space_zarr_root) and (args.data_format!='zarr' or not args.zarr_random_image_batches):
-        raise ValueError('--hsc-zarr-root/--space-zarr-root require --data-format zarr --zarr-random-image-batches')
-    if args.gradient_debug_probes:
-        args.gradient_debug = True
-    if args.adam_state_log and args.adam_state_log_interval < 1:
-        raise ValueError('--adam-state-log-interval must be positive')
-    if args.adam_state_log and args.model_variant != 'sam_per_band':
-        raise ValueError('--adam-state-log currently requires --model-variant sam_per_band')
-    if args.gradient_debug:
-        if args.mode != 'train':
-            raise ValueError('--gradient-debug is a training diagnostic')
-        if args.gradient_debug_interval<1 or args.gradient_debug_samples_per_dataset<0 or args.gradient_debug_batch_size<1:
-            raise ValueError('Gradient debug requires interval>=1, samples>=0, batch-size>=1')
-    if args.seg_loss_weight is None:
-        args.seg_loss_weight = 0.0 if args.detection_only else 1.0
-    if args.single_band_detector:
-        if args.use_ex_link_postprocess or args.train_detect_ex_link or not args.disable_ex_loss:
-            print("single-band detector mode: forcing model_variant=per_band and disabling EX loss/linking")
-        args.model_variant = "per_band"
-        args.disable_ex_loss = True
-        args.use_ex_link_postprocess = False
-        args.train_detect_ex_link = False
-    if args.detection_only:
-        args.shape_loss_weight = 0.0
-        args.disable_ex_loss = True
-        args.use_ex_link_postprocess = False
-        args.train_detect_ex_link = False
-    if args.zarr_random_image_batches:
-        if args.data_format != "zarr":
-            raise ValueError("--zarr-random-image-batches requires --data-format zarr")
-        args.detection_linking = False
-        if args.model_variant == "auto":
-            args.model_variant = "sam_per_band"
-        elif args.model_variant != "sam_per_band":
-            raise ValueError("--zarr-random-image-batches is currently implemented only for --model-variant sam_per_band")
-        args.disable_ex_loss = True
-        args.use_ex_link_postprocess = False
-        args.train_detect_ex_link = False
-        args.enable_triplet = False
-    if args.model_variant == "sam_per_band":
-        args.seg_loss_weight = 0.0
-        args.disable_ex_loss = True
-        args.enable_en_loss = False
-        args.use_en_postprocess = False
-        args.use_ex_link_postprocess = False
-        args.train_detect_ex_link = False
-        args.enable_triplet = False
-        args.enable_pu_self_training = False
-    if len(args.segmentation_class_weights) < 2:
-        raise ValueError("--segmentation-class-weights requires at least background and foreground weights")
-    if int(args.seg_classes) < 2:
-        raise ValueError("--seg-classes must be >= 2")
-    if int(args.shape_center_size) <= 0 or int(args.shape_center_size) % 2 != 1:
-        raise ValueError("--shape-center-size must be a positive odd integer, normally 3 or 5")
     inferred_proposal={'proposal_mode':'ordinal','heatmap_image_fusion':False}
+    input_checkpoint = None
+    checkpoint_model_state = {}
+    saved_training_state = None
+    saved_loss_config = None
     if args.checkpoint:
         from sam_backbone.heatmap import proposal_kwargs_from_state_dict
-        saved=torch.load(_expand_path(args.checkpoint),map_location='cpu',weights_only=False)
-        inferred_proposal=proposal_kwargs_from_state_dict(saved.get('model',saved))
-        saved_args=saved.get('args',{})
-        import sys
+        input_checkpoint = load_cellect_checkpoint(_expand_path(args.checkpoint))
+        checkpoint_model_state = input_checkpoint.get('model', input_checkpoint)
+        if args.resume:
+            saved_training_state = input_checkpoint.get('training_state')
+            if saved_training_state is None:
+                raise ValueError('Checkpoint has no optimizer training_state; use --checkpoint for weights-only initialization')
+            saved_loss_config = input_checkpoint.get('loss_weights')
+        inferred_proposal=proposal_kwargs_from_state_dict(checkpoint_model_state)
+        saved_args=input_checkpoint.get('args',{})
+        if args.resume and saved_args.get("sam_init") == "random" and args.sam_init != "random":
+            raise ValueError("Resume this scratch run with --sam-init random and the original LR settings")
+        if args.resume and args.sam_init == "random" and saved_args.get("sam_init") != "random":
+            raise ValueError("--sam-init random can only resume a checkpoint from a random-init run")
         for name in ('heatmap_loss','heatmap_sigma_mode','heatmap_sigma','heatmap_sigma_min',
                      'heatmap_sigma_max','heatmap_boundary_tolerance','heatmap_psf_ee_root',
                      'offset_center_size','offset_loss_weight'):
             flag='--'+name.replace('_','-')
             if name in saved_args and not any(t==flag or t.startswith(flag+'=') for t in sys.argv[1:]):
                 setattr(args,name,saved_args[name])
-        del saved
-    if args.proposal_mode is None:args.proposal_mode=inferred_proposal['proposal_mode']
-    if args.heatmap_image_fusion is None:args.heatmap_image_fusion=inferred_proposal['heatmap_image_fusion']
-    if args.confidence_cumulative_weight and (args.proposal_mode != 'ordinal' or args.confidence_loss_mode != 'ce_hard'):
-        raise ValueError('--confidence-cumulative-weight requires ordinal proposals and --confidence-loss-mode ce_hard')
-    if args.proposal_mode=='heatmap':
-        if args.model_variant!='sam_per_band' or args.data_format!='zarr':
-            raise ValueError('Heatmap proposal currently requires sam_per_band and Zarr sparse GT')
-        from sam_backbone.heatmap import HeatmapConfig
-        HeatmapConfig(sigma=args.heatmap_sigma,boundary_tolerance=args.heatmap_boundary_tolerance,
-            offset_size=args.offset_center_size,shape_size=args.shape_center_size)
-        if not 0<args.heatmap_sigma_min<=args.heatmap_sigma_max:
-            raise ValueError('Invalid heatmap sigma clipping bounds')
-        args.confidence_threshold=.5
-        args.confidence_score='heatmap'
-        args.nms_radius=1
-        args.use_ordinal_expectation=False
-        args.center_loss_weight=0.
-        args.small_shape_loss_weight=0.
-        args.confidence_loss_mode='heatmap_'+args.heatmap_loss
+    configure_proposals(args, inferred_proposal)
     distributed, rank, world_size, local_rank, device, backend = _setup_distributed(args)
     is_main = _is_main(rank)
     run = None
     gradient_run = None
+    checkpoint_lock = None
+    exit_code = 0
     if device.type == "cuda" and not bool(args.disable_tf32):
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
@@ -1714,7 +334,10 @@ def main() -> None:
             targets_dir = None
         image_cache_dir = _expand_path(args.image_cache_dir) if args.image_cache_dir else None
         out_dir = _expand_path(args.out_dir)
+        checkpoint_dir = _checkpoint_output_directory(args, out_dir)
         if is_main:
+            if args.mode == 'train':
+                checkpoint_lock = _lock_checkpoint_output(checkpoint_dir, _expand_path(args.resume) if args.resume else None)
             out_dir.mkdir(parents=True, exist_ok=True)
         _sync_distributed()
 
@@ -1740,7 +363,8 @@ def main() -> None:
                 raise ValueError("--reference-dir/--cutout-dir/--band-reference-root are legacy-only options")
             if bool(args.zarr_random_image_batches):
                 records = discover_zarr_image_records(root, bands=args.bands, max_records=discover_max_records,
-                    hsc_root=args.hsc_zarr_root,space_root=args.space_zarr_root)
+                    hsc_root=args.hsc_zarr_root,space_root=args.space_zarr_root,
+                    include_grid_gap_tiles=args.include_grid_gap_tiles)
                 if is_main:
                     print('Zarr inputs: '+json.dumps({k:str(v) for k,v in zarr_image_input_roots(
                         root,hsc_root=args.hsc_zarr_root,space_root=args.space_zarr_root).items()}),flush=True)
@@ -1749,7 +373,10 @@ def main() -> None:
                         f"batch-size={args.batch_size} counts images."
                     )
             else:
-                records = discover_zarr_records(root, bands=args.bands, max_records=discover_max_records)
+                records = discover_zarr_records(root, bands=args.bands, max_records=discover_max_records,
+                                                include_grid_gap_tiles=args.include_grid_gap_tiles)
+            if is_main:
+                print(f"[zarr] include_grid_gap_tiles={args.include_grid_gap_tiles} (before split/sampling)", flush=True)
         else:
             records = discover_cutout_records(
                 root,
@@ -2187,14 +814,6 @@ def main() -> None:
         if bool(args.heatmap_image_fusion) and model_variant!='sam_per_band':
             raise ValueError('--image-fusion requires --model-variant sam_per_band')
         if model_variant == "sam_per_band":
-            args.seg_loss_weight = 0.0
-            args.disable_ex_loss = True
-            args.enable_en_loss = False
-            args.use_en_postprocess = False
-            args.use_ex_link_postprocess = False
-            args.train_detect_ex_link = False
-            args.enable_triplet = False
-            args.enable_pu_self_training = False
             if (
                 int(args.sam_lr_phase2_epoch) < 0
                 and (
@@ -2220,11 +839,7 @@ def main() -> None:
 
         if model_variant == "sam_per_band":
             from sam_backbone.prompt_ir import PromptIRConfig, normalize_prompt_ir_stages, prompt_ir_kwargs_from_state_dict
-            prompt_state={}
-            if args.checkpoint:
-                prompt_checkpoint=torch.load(_expand_path(args.checkpoint),map_location='cpu')
-                prompt_state=prompt_checkpoint.get('model',prompt_checkpoint)
-            inferred_prompt=prompt_ir_kwargs_from_state_dict(prompt_state)
+            inferred_prompt=prompt_ir_kwargs_from_state_dict(checkpoint_model_state)
             if args.sam_prompt_ir is None:args.sam_prompt_ir=inferred_prompt['decoder_prompt_ir']
             prompt_config=dict(inferred_prompt.get('prompt_ir_config',{}))
             for option,key in [('sam_prompt_ir_components','num_prompts'),('sam_prompt_ir_dim','prompt_dim'),
@@ -2239,20 +854,12 @@ def main() -> None:
                 args.sam_prompt_ir_lr=5.*max(float(args.lr),float(args.sam_encoder_lr))
             if not np.isfinite(args.sam_prompt_ir_lr) or args.sam_prompt_ir_lr<0:
                 raise ValueError('--sam-prompt-ir-lr must be finite and nonnegative')
-            if args.checkpoint:del prompt_checkpoint
-            del prompt_state
             if args.sam_encoder_style_prompt is None:
-                args.sam_encoder_style_prompt = False
-                if args.checkpoint:
-                    style_ckpt = torch.load(_expand_path(args.checkpoint), map_location="cpu")
-                    style_state = style_ckpt.get("model", style_ckpt) if isinstance(style_ckpt, dict) else style_ckpt
-                    if isinstance(style_state, dict):
-                        args.sam_encoder_style_prompt = any(
-                            "encoder.style_router." in str(key)
-                            or "encoder.image_encoder.style_adapters." in str(key)
-                            for key in style_state
-                        )
-                    del style_ckpt, style_state
+                args.sam_encoder_style_prompt = any(
+                    "encoder.style_router." in str(key)
+                    or "encoder.image_encoder.style_adapters." in str(key)
+                    for key in checkpoint_model_state
+                )
             if (
                 bool(args.zarr_random_image_batches)
                 and bool(args.sam_encoder_style_prompt)
@@ -2264,15 +871,9 @@ def main() -> None:
                     )
                 args.sam_encoder_style_prompt = False
             if args.sam_decoder_film is None:
-                args.sam_decoder_film = False
-                if args.checkpoint:
-                    film_ckpt = torch.load(_expand_path(args.checkpoint), map_location="cpu")
-                    film_state = film_ckpt.get("model", film_ckpt) if isinstance(film_ckpt, dict) else film_ckpt
-                    if isinstance(film_state, dict):
-                        args.sam_decoder_film = any(
-                            "decoder.denoised_film." in str(key) for key in film_state
-                        )
-                    del film_ckpt, film_state
+                args.sam_decoder_film = any(
+                    "decoder.denoised_film." in str(key) for key in checkpoint_model_state
+                )
             if bool(args.sam_encoder_style_prompt) and args.sam_model_type != "vit_b":
                 raise ValueError("--sam-encoder-style-prompt currently supports vit_b only")
             if bool(args.sam_encoder_style_prompt) and bool(args.sam_decoder_film):
@@ -2287,7 +888,12 @@ def main() -> None:
                 args.sam_model_type,
                 proposal_mode=args.proposal_mode,
                 heatmap_image_fusion=args.heatmap_image_fusion,
-                checkpoint=_expand_path(args.sam_checkpoint) if args.sam_checkpoint else None,
+                random_init=args.sam_init == "random",
+                checkpoint=(
+                    _expand_path(args.sam_checkpoint)
+                    if args.sam_checkpoint and input_checkpoint is None
+                    else None
+                ),
                 num_bands=len(args.bands),
                 image_size=512,
                 patch_size=16,
@@ -2351,14 +957,12 @@ def main() -> None:
                 shape_channels=3,
             ).to(device)
 
-        if args.checkpoint:
-            ckpt = torch.load(_expand_path(args.checkpoint), map_location="cpu", weights_only=False)
-            state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
-            if model_variant == "sam_per_band" and (
+        if input_checkpoint is not None:
+            if not args.resume and model_variant == "sam_per_band" and (
                 bool(args.sam_decoder_film) or bool(args.sam_encoder_style_prompt) or bool(args.sam_prompt_ir)
                 or bool(args.heatmap_image_fusion)
             ):
-                incompatible = model.load_state_dict(state, strict=False)
+                incompatible = model.load_state_dict(checkpoint_model_state, strict=False)
                 allowed_missing_prefixes = []
                 if args.heatmap_image_fusion:
                     allowed_missing_prefixes.append('decoder.heatmap_image_pyramid.')
@@ -2388,15 +992,15 @@ def main() -> None:
                         flush=True,
                     )
             else:
-                model.load_state_dict(state)
+                model.load_state_dict(checkpoint_model_state)
             if hasattr(model, "EX") and hasattr(model, "EN"):
-                if isinstance(ckpt, dict) and ckpt.get("EX") is not None:
-                    model.EX.load_state_dict(ckpt["EX"])
-                if isinstance(ckpt, dict) and ckpt.get("EN") is not None:
-                    model.EN.load_state_dict(ckpt["EN"])
+                if input_checkpoint.get("EX") is not None:
+                    model.EX.load_state_dict(input_checkpoint["EX"])
+                if input_checkpoint.get("EN") is not None:
+                    model.EN.load_state_dict(input_checkpoint["EN"])
 
-        if args.checkpoint:
-            del ckpt  # Do not retain a CPU copy of a potentially large Adam state while training.
+        # Retain only the optimizer/RNG payload needed by a full resume.
+        del input_checkpoint, checkpoint_model_state
         model = _compile_sam_mask_decoder_modules(model, args, is_main=is_main)
         model = _compile_sam_runtime_model(model, args, is_main=is_main)
 
@@ -2532,6 +1136,9 @@ def main() -> None:
                 drop_steps=drop_steps,
                 drop_gamma=float(args.sam_lr_drop_gamma),
             )
+            if is_main and args.sam_init == "random":
+                print(f"[SAM] random initialization (Xavier ViT, native prompt/mask/proposal heads); "
+                      f"linear warmup {warmup_steps}/{total_steps} optimizer updates", flush=True)
             scheduler = None
             sam_phase2_lr_overrides: dict[str, float] = {}
             if int(args.sam_lr_phase2_epoch) >= 0:
@@ -2550,6 +1157,36 @@ def main() -> None:
             sam_phase2_lr_overrides = {}
 
         triplet_loss_fn = HardTripletLoss(weights.triplet_margin)
+
+        best_val = float("inf")
+        best_state_cpu: dict[str, torch.Tensor] | None = None
+        global_step = 0
+        start_epoch = 0
+        resumed_phase2 = False
+        resume_rng = None
+        train_state_digest = records_digest(train_records + val_records)
+        initial_loader_length = len(train_loader)
+        if args.save_optimizer_state and use_zarr_worker_chunks and train_epoch_setter is not None:
+            train_epoch_setter.deterministic_augment = True
+        if saved_training_state is not None:
+            if isinstance(saved_loss_config, dict):
+                # Checkpoints written before this optional loss are exact CE-only resumes.
+                saved_loss_config = {"confidence_cumulative_weight": 0.0, **saved_loss_config}
+            if saved_loss_config != asdict(weights):
+                raise ValueError('Full resume requires unchanged loss configuration; use --checkpoint for a new experiment')
+            start_epoch, global_step, best_val, resumed_phase2 = restore_training(
+                saved_training_state, optimizer, sam_iteration_scheduler or scheduler,
+                device=device, train_digest=train_state_digest, loader_length=initial_loader_length)
+            if args.stop_after_epoch is not None and start_epoch >= args.stop_after_epoch:
+                raise ValueError('Resume checkpoint is already at or past --stop-after-epoch')
+            resume_rng = saved_training_state['rng_states'][rank]
+            if is_main:
+                print(f'[resume] next epoch={start_epoch+1}, global iteration={global_step}; '
+                      'Adam/scheduler/RNG restored', flush=True)
+        del saved_training_state, saved_loss_config
+        # All ranks must accept the checkpoint before rank 0 opens a W&B run.
+        if args.resume:
+            _sync_distributed()
 
         metadata = {
             "args": vars(args),
@@ -2578,6 +1215,11 @@ def main() -> None:
             "band_reference_root": str(band_reference_root) if band_reference_root is not None else None,
             "model_variant": model_variant,
             "sam_model_type": str(args.sam_model_type) if model_variant == "sam_per_band" else None,
+            "sam_initialization": (
+                ("xavier_vit" if args.sam_init == "random" else
+                 "official_checkpoint" if args.sam_checkpoint else "module_defaults")
+                if model_variant == "sam_per_band" else None
+            ),
             "sam_checkpoint": str(_expand_path(args.sam_checkpoint)) if model_variant == "sam_per_band" and args.sam_checkpoint else None,
             "sam_cen_enabled": bool(model_variant == "sam_per_band" and not args.disable_sam_cen),
             "sam_decoder_film": bool(model_variant == "sam_per_band" and args.sam_decoder_film),
@@ -2647,109 +1289,38 @@ def main() -> None:
             "pu_pseudo_label_path": str(pseudo_label_path) if pseudo_label_path is not None else None,
         }
         if is_main:
-            (out_dir / "run_config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+            metadata["checkpoint_dir"] = str(checkpoint_dir)
+            configuration = json.dumps(metadata, indent=2)
+            (out_dir / "run_config.json").write_text(configuration, encoding="utf-8")
+            if checkpoint_dir.resolve() != out_dir.resolve():
+                (checkpoint_dir / "run_config.json").write_text(configuration, encoding="utf-8")
             run = _init_wandb_or_disable(args, out_dir=out_dir, metadata=metadata, is_main=is_main)
+            if run is not None and run.resumed and global_step < run.starting_step:
+                print(f'[wandb] resumed {run.id}; replay still runs locally, but metrics below '
+                      f'step {run.starting_step} are not re-logged', flush=True)
         adam_state_logger = None
         if args.adam_state_log and is_main:
             from utils.adam_state import AdamStateLogger
 
             def adam_log(metrics, iteration, epoch):
-                if run is not None:
-                    run.log({**{f'adam/{k}': v for k, v in metrics.items()},
-                             'iteration': int(iteration), 'epoch': int(epoch)},
-                            step=int(iteration), commit=False)
+                _log_training_wandb(run, {**{f'adam/{k}': v for k, v in metrics.items()},
+                                   'iteration': int(iteration), 'epoch': int(epoch)},
+                                   step=int(iteration), commit=False)
 
             adam_state_logger = AdamStateLogger(out_dir / 'adam_state',
                 interval=int(args.adam_state_log_interval), log_fn=adam_log)
             print(f'[adam_state] enabled: interval={args.adam_state_log_interval} optimizer updates; '
                   'scopes=encoder,proposal_decoder,mask_decoder; W&B adam/* + local JSONL', flush=True)
-        gradient_debugger = None
-        if args.gradient_debug:
-            if model_variant != 'sam_per_band':
-                raise ValueError('--gradient-debug currently requires --model-variant sam_per_band')
-            if is_main and run is not None:
-                try:
-                    gradient_run = wandb.init(project=str(args.wandb_project),
-                        entity=str(args.wandb_entity) if args.wandb_entity else None,
-                        name=f'{args.wandb_run_name or out_dir.name}-gradient_debug',
-                        group='gradient_debug',job_type='gradient_debug',dir=str(out_dir),
-                        mode=str(args.wandb_mode),reinit='create_new',
-                        settings=wandb.Settings(console='off'),
-                        config=dict(training_run_id=run.id,training_output=str(out_dir),
-                            interval=args.gradient_debug_interval,
-                            samples_per_dataset=args.gradient_debug_samples_per_dataset,
-                            probe_config=args.gradient_debug_probes,
-                            probe_batch_size=args.gradient_debug_batch_size,
-                            probe_mode='eval gradients after optimizer update; fixed examples',
-                            full_mixture='weighted by training record counts; samples=0 enables full traversal'))
-                    gradient_run.define_metric('iteration')
-                    gradient_run.define_metric('gradient_debug/*',step_metric='iteration')
-                except Exception as exc:
-                    print(f'WARNING: gradient_debug W&B unavailable; local JSONL still enabled: {exc}',flush=True)
-
-            def gradient_log(metrics, iteration, epoch):
-                if gradient_run is not None:
-                    gradient_run.log({**{f'gradient_debug/{k}':v for k,v in metrics.items()},
-                                      'iteration':int(iteration),'epoch':int(epoch)},step=int(iteration))
-
-            gradient_debugger = GradientDebugger(train_ds,train_records,collate_cutouts,
-                out_dir/'gradient_debug',interval=int(args.gradient_debug_interval),
-                samples_per_dataset=int(args.gradient_debug_samples_per_dataset),
-                batch_size=int(args.gradient_debug_batch_size),seed=int(args.seed),log_fn=gradient_log,
-                hang_timeout_seconds=float(args.gradient_debug_hang_timeout),
-                probe_config=args.gradient_debug_probes)
-            if is_main:
-                print('[gradient_debug] enabled: group=gradient_debug; exact parameter dot products; '
-                      f'fixed probes={ {k:len(v) for k,v in gradient_debugger.indices.items()} }; '
-                      'full = record-weighted dataset mixture',flush=True)
-                if gradient_debugger.cohorts:
-                    print(f'[gradient_debug] scene cohorts={ {k:len(v) for k,v in gradient_debugger.cohorts.items()} }; '
-                          'cohort gradients reuse the same forwards and are excluded from full mixture',flush=True)
+        gradient_debugger, gradient_run = create_gradient_debugger(
+            args, train_ds, train_records, collate_cutouts, out_dir, run, is_main=is_main)
         _sync_distributed()
 
-        best_val = float("inf")
-        best_state_cpu: dict[str, torch.Tensor] | None = None
-        global_step = 0
-        start_epoch = 0
-        prediction_recorder = None
-        if args.prediction_trace_script:
-            import importlib.util
-            spec = importlib.util.spec_from_file_location('external_prediction_trace', _expand_path(args.prediction_trace_script))
-            plugin = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(plugin)
-            trace_error = None
-            try:
-                prediction_recorder = plugin.Recorder(config=args.prediction_trace_probes,
-                    output_dir=args.prediction_trace_output or str(out_dir/'prediction_trace'),
-                    epochs=args.prediction_trace_epochs, start_step=args.prediction_trace_start_step,
-                    end_step=args.prediction_trace_end_step, interval=args.prediction_trace_interval)
-            except Exception as exc:
-                trace_error = repr(exc)
-            trace_errors = [trace_error]
-            if distributed:
-                trace_errors = [None] * world_size
-                dist.all_gather_object(trace_errors, trace_error)
-            if any(trace_errors):raise RuntimeError(f'Prediction trace initialization failed: {trace_errors}')
-        from utils.training_resume import records_digest, restore_training, gather_rng, training_state, atomic_save
-        train_state_digest = records_digest(train_records + val_records)
-        initial_loader_length = len(train_loader)
-        if args.save_optimizer_state and use_zarr_worker_chunks and train_epoch_setter is not None:
-            train_epoch_setter.deterministic_augment = True
-        if args.resume:
-            saved_resume = torch.load(_expand_path(args.resume), map_location='cpu', weights_only=False)
-            saved_weights = saved_resume.get('loss_weights')
-            if isinstance(saved_weights, dict):
-                # Checkpoints written before this optional loss are exact CE-only resumes.
-                saved_weights = {"confidence_cumulative_weight": 0.0, **saved_weights}
-            if saved_weights != asdict(weights):
-                raise ValueError('Full resume requires unchanged loss configuration; use --checkpoint for a new experiment')
-            if 'training_state' not in saved_resume:
-                raise ValueError('Checkpoint has no optimizer training_state; use --checkpoint for weights-only initialization')
-            start_epoch, global_step, best_val, resumed_phase2 = restore_training(
-                saved_resume['training_state'], optimizer, sam_iteration_scheduler or scheduler,
-                device=device, train_digest=train_state_digest, loader_length=initial_loader_length)
-            del saved_resume
-            if is_main: print(f'[resume] next epoch={start_epoch+1}, global iteration={global_step}; Adam/scheduler/RNG restored',flush=True)
+        prediction_recorder = create_prediction_recorder(
+            args, out_dir, distributed=distributed, world_size=world_size)
+        if resume_rng is not None:
+            # Monitoring/plugin setup must not advance the resumed RNG stream.
+            restore_rng(resume_rng, device)
+            del resume_rng
 
         def _wandb_iteration_log(metrics: dict[str, float], step: int) -> None:
             if run is None or not is_main:
@@ -2763,7 +1334,7 @@ def main() -> None:
                 else:
                     payload[f"train/iteration/{key}"] = value
             payload["iteration"] = int(step)
-            wandb.log(payload, step=int(step))
+            _log_training_wandb(run, payload, step=step)
 
         wandb_iteration_log_fn = (
             _wandb_iteration_log
@@ -2771,7 +1342,7 @@ def main() -> None:
             else None
         )
 
-        sam_phase2_applied = resumed_phase2 if args.resume else False
+        sam_phase2_applied = resumed_phase2
 
         def _phase2_active(epoch: int) -> bool:
             return (
@@ -2827,57 +1398,7 @@ def main() -> None:
                 detach_mask_prompt_shapes=True,
             )
 
-        def _wandb_epoch_loss_metrics(metrics: dict[str, float], active_weights: LossWeights) -> dict[str, float]:
-            filtered: dict[str, float] = {
-                "total": float(metrics["total"]),
-            }
-            if float(active_weights.confidence_outer_weight) > 0.0 and "confidence" in metrics:
-                filtered["confidence"] = float(metrics["confidence"])
-                for name in ("confidence_ce", "confidence_cumulative"):
-                    if name in metrics:
-                        filtered[name] = float(metrics[name])
-            if float(active_weights.segmentation_outer_weight) > 0.0 and "seg" in metrics:
-                filtered["seg"] = float(metrics["seg"])
-            if float(active_weights.shape_outer_weight) > 0.0 and "shape" in metrics:
-                filtered["shape"] = float(metrics["shape"])
-            if float(active_weights.center_position) > 0.0 and "center" in metrics:
-                filtered["center"] = float(metrics["center"])
-            if args.proposal_mode=='heatmap' and active_weights.offset_loss_weight>0 and 'center' in metrics:
-                filtered['offset']=float(metrics.get('offset',metrics['center']))
-            if float(active_weights.small_shape_loss_weight) > 0.0 and "small_shape" in metrics:
-                filtered["small_shape"] = float(metrics["small_shape"])
-            if float(active_weights.style_router_loss_weight) > 0.0 and "style_router" in metrics:
-                filtered["style_router"] = float(metrics["style_router"])
-            if bool(args.enable_triplet) and float(active_weights.triplet_outer_weight) > 0.0 and "triplet" in metrics:
-                filtered["triplet"] = float(metrics["triplet"])
-            if bool(ex_enabled) and float(active_weights.matcher_outer_weight) > 0.0 and "ex_class" in metrics:
-                filtered["ex_class"] = float(metrics["ex_class"])
-            if bool(en_enabled) and float(active_weights.matcher_outer_weight) > 0.0 and "en_class" in metrics:
-                filtered["en_class"] = float(metrics["en_class"])
-            active_mask_keys = active_mask_loss_keys(active_weights)
-            if float(active_weights.mask_outer_weight) > 0.0 and active_mask_keys and "mask" in metrics:
-                filtered["mask"] = float(metrics["mask"])
-                if "mask_gt" in metrics:
-                    filtered["mask_gt"] = float(metrics["mask_gt"])
-                if "mask_pred" in metrics:
-                    filtered["mask_pred"] = float(metrics["mask_pred"])
-                if "mask_prompts" in metrics:
-                    filtered["mask_prompts"] = float(metrics["mask_prompts"])
-                if "mask_gt_prompts" in metrics:
-                    filtered["mask_gt_prompts"] = float(metrics["mask_gt_prompts"])
-                if "mask_pred_prompts" in metrics:
-                    filtered["mask_pred_prompts"] = float(metrics["mask_pred_prompts"])
-                for key in active_mask_keys:
-                    metric_key = f"mask_{key}"
-                    if metric_key in metrics:
-                        filtered[metric_key] = float(metrics[metric_key])
-            # Group means are normalized within GT/pred pools (not contributions
-            # to the mixed loss). Counts distinguish zero loss from no targets.
-            filtered.update({key: float(value) for key, value in metrics.items()
-                if key.startswith(("mask_gt_", "mask_pred_")) or key == "mask_actual_pred_fraction"})
-            return filtered
-
-        for epoch in range(start_epoch, args.epochs):
+        for epoch in range(start_epoch, args.stop_after_epoch or args.epochs):
             phase2_started = _apply_phase2_lrs(epoch)
             epoch_weights = _weights_for_epoch(epoch)
             proposal_frozen = _proposal_frozen(epoch)
@@ -3020,11 +1541,7 @@ def main() -> None:
             checkpoint_rng = gather_rng(device) if args.save_optimizer_state else None
             if is_main:
                 lr_groups = {str(group.get("name", idx)): float(group["lr"]) for idx, group in enumerate(optimizer.param_groups)}
-                effective_mask_outer_weight = (
-                    0.0
-                    if int(epoch) < max(0, int(epoch_weights.mask_loss_warmup_epochs))
-                    else float(epoch_weights.mask_outer_weight)
-                )
+                effective_mask_outer_weight = mask_outer_weight_for_epoch(epoch, epoch_weights)
                 log_line = {
                     "epoch": epoch,
                     "train": train_metrics,
@@ -3058,64 +1575,11 @@ def main() -> None:
                         det_metrics["linking_metrics_json"] = str(link_epoch_json)
                         det_metrics["linking_metrics_latest_json"] = str(link_latest_json)
                 if run is not None:
-                    epoch_payload = {
-                        "epoch": int(epoch),
-                        "iteration": int(global_step),
-                        "prompt/predicted_ratio": float(
-                            0.0
-                            if int(epoch) < int(epoch_weights.mask_prompt_gt_epochs)
-                            else (
-                                1.0
-                                if int(epoch) >= int(epoch_weights.mask_prompt_pred_epoch)
-                                else float(int(epoch) - int(epoch_weights.mask_prompt_gt_epochs))
-                                / max(
-                                    float(
-                                        int(epoch_weights.mask_prompt_pred_epoch)
-                                        - int(epoch_weights.mask_prompt_gt_epochs)
-                                    ),
-                                    1.0,
-                                )
-                            )
-                        ),
-                        "mask/effective_outer_weight": float(
-                            0.0
-                            if int(epoch) < max(0, int(epoch_weights.mask_loss_warmup_epochs))
-                            else float(epoch_weights.mask_outer_weight)
-                        ),
-                        "proposal/frozen": float(proposal_frozen),
-                        "proposal/encoder_frozen": float(encoder_frozen),
-                        "sam_phase2/active": float(_phase2_active(epoch)),
-                        "proposal/confidence_loss_weight": float(epoch_weights.confidence_outer_weight),
-                        "proposal/shape_loss_weight": float(epoch_weights.shape_outer_weight),
-                        "proposal/center_loss_weight": float(epoch_weights.center_position),
-                        "proposal/offset_loss_weight": float(epoch_weights.offset_loss_weight) if args.proposal_mode=='heatmap' else 0.0,
-                        "proposal/small_shape_loss_weight": float(epoch_weights.small_shape_loss_weight),
-                    }
-                    epoch_payload["prompt/gt_ratio"] = 1.0 - float(epoch_payload["prompt/predicted_ratio"])
-                    epoch_payload.update(
-                        {
-                            f"train/epoch/{key}": float(value)
-                            for key, value in _wandb_epoch_loss_metrics(train_metrics, epoch_weights).items()
-                        }
+                    epoch_payload = wandb_epoch_metrics(
+                        log_line, step=global_step, weights=epoch_weights, args=args,
+                        ex_enabled=ex_enabled, en_enabled=en_enabled, run_detect=run_detect,
                     )
-                    epoch_payload.update(
-                        {
-                            f"val/epoch/{key}": float(value)
-                            for key, value in _wandb_epoch_loss_metrics(val_metrics, epoch_weights).items()
-                        }
-                    )
-                    epoch_payload["lr/epoch/default"] = float(optimizer.param_groups[0]["lr"])
-                    epoch_payload.update({f"lr/epoch/{name}": float(value) for name, value in lr_groups.items()})
-                    if sam_iteration_scheduler is not None:
-                        sched_state = sam_iteration_scheduler.state_dict()
-                        epoch_payload["lr_schedule/step_count"] = int(sched_state.get("step_count", 0))
-                    if run_detect:
-                        buckets = {"overall": det_metrics.get("overall", {}), **det_metrics.get("per_band", {})}
-                        for band, metrics in buckets.items():
-                            for key, value in metrics.items():
-                                if isinstance(value, (int, float)):
-                                    epoch_payload[f"detection/val/{band}/{key}"] = float(value)
-                    wandb.log(epoch_payload, step=int(global_step))
+                    _log_training_wandb(run, epoch_payload, step=global_step)
                 ckpt = _checkpoint_payload(
                     model,
                     model_variant=model_variant,
@@ -3131,15 +1595,26 @@ def main() -> None:
                         epoch=epoch, global_step=global_step, best_val=min(best_val, float(val_total_tensor.item())),
                         rng_states=checkpoint_rng, train_digest=train_state_digest,
                         loader_length=initial_loader_length, phase2_applied=sam_phase2_applied)
+                completed_epoch = epoch + 1
+                numbered = checkpoint_dir / f"epoch_{completed_epoch:04d}.pt"
+                keep = completed_epoch in args.keep_epoch_checkpoint
                 if args.ckpt_interval < 0:
-                    atomic_save(ckpt, out_dir / "last.pt")
-                elif int(args.ckpt_interval)>0 and (epoch + 1) % int(args.ckpt_interval) == 0:
-                    atomic_save(ckpt, out_dir / f"epoch_{epoch + 1:04d}.pt")
+                    last = checkpoint_dir / "last.pt"
+                    atomic_save(ckpt, last)
+                    if keep:
+                        # Subsequent atomic replacements of last.pt leave this inode intact.
+                        link_tmp = numbered.with_name(numbered.name + ".link.tmp")
+                        link_tmp.unlink(missing_ok=True)
+                        os.link(last, link_tmp)
+                        link_tmp.replace(numbered)
+                elif keep or (args.ckpt_interval > 0 and completed_epoch % args.ckpt_interval == 0):
+                    atomic_save(ckpt, numbered)
                 best_updated = False
                 if val_metrics["total"] < best_val:
                     best_val = val_metrics["total"]
-                    best_state_cpu = _state_dict_cpu_copy(eval_model)
-                    atomic_save(ckpt, out_dir / "best.pt")
+                    if model_variant != "sam_per_band" and args.enable_pu_self_training:
+                        best_state_cpu = _state_dict_cpu_copy(eval_model)
+                    atomic_save(ckpt, checkpoint_dir / "best.pt")
                     best_updated = True
                 log_line["best_updated"] = best_updated
                 if (
@@ -3150,7 +1625,7 @@ def main() -> None:
                 ):
                     if best_state_cpu is None:
                         best_state_cpu = _state_dict_cpu_copy(eval_model)
-                        atomic_save(ckpt, out_dir / "best.pt")
+                        atomic_save(ckpt, checkpoint_dir / "best.pt")
                     current_state = _state_dict_cpu_copy(eval_model)
                     eval_model.load_state_dict(best_state_cpu)
                     pseudo_path = out_dir / "pseudo_labels" / f"epoch_{epoch + 1:04d}.json"
@@ -3195,12 +1670,19 @@ def main() -> None:
             ):
                 train_ds.reload_pseudo_labels(pseudo_label_path)
                 train_loader = DataLoader(train_ds, **_loader_kwargs(args, shuffle=train_sampler is None, sampler=train_sampler))
+    except BaseException as exc:
+        exit_code = 130 if isinstance(exc, KeyboardInterrupt) else 1
+        raise
     finally:
-        if gradient_run is not None:
-            gradient_run.finish()
-        if run is not None:
-            wandb.finish()
-        _cleanup_distributed()
+        try:
+            _finish_wandb_run(gradient_run, exit_code=exit_code)
+            _finish_wandb_run(run, exit_code=exit_code)
+        finally:
+            try:
+                _cleanup_distributed()
+            finally:
+                if checkpoint_lock is not None:
+                    checkpoint_lock.close()
 
 
 if __name__ == "__main__":

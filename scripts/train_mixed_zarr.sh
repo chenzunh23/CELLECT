@@ -9,25 +9,37 @@ ROOT=${ROOT:-${SPACE_ROOT:-${HSC_ROOT:-/data/czh23/analysis/2026-09/2026-09-28/t
 SPLITS=${SPLITS:-}
 TRAIN_FILE=${TRAIN_FILE:-${SPLITS:+$SPLITS/train.txt}}
 VAL_FILE=${VAL_FILE:-${SPLITS:+$SPLITS/val.txt}}
-OUT=${OUT:-/data/czh23/analysis/2026-10/2026-10-02/cellect_mixed_pred_iou}
-SAM_MODEL_TYPE=${SAM_MODEL_TYPE:-vit_b}
-if [[ -z "${SAM_CKPT:-}" ]]; then
-  case "$SAM_MODEL_TYPE" in
-    vit_b) SAM_CKPT=/home/czh23/sam_ckpts/sam_vit_b_01ec64.pth ;;
-    vit_l) SAM_CKPT=/home/czh23/sam_ckpts/sam_vit_l_0b3195.pth ;;
-    vit_h) SAM_CKPT=/home/czh23/sam_ckpts/sam_vit_h_4b8939.pth ;;
-    *) echo "Unsupported SAM_MODEL_TYPE=$SAM_MODEL_TYPE" >&2; exit 1 ;;
-  esac
+RESULTS_ROOT=${RESULTS_ROOT:-/data/czh23/analysis/$(date +%Y-%m)/$(date +%F)/training}
+OUT=${OUT:-$RESULTS_ROOT/${WANDB_RUN_NAME:-cellect_$(date +%Y%m%d_%H%M%S)}}
+CKPT_ROOT=${CKPT_ROOT:-/data/czh23/ckpts}
+out_name=$(basename -- "$OUT")
+case "${OUT%/}/" in
+  "${CKPT_ROOT%/}/") echo 'OUT must identify a run, not the checkpoint root itself.' >&2; exit 2 ;;
+  "${CKPT_ROOT%/}/"*) CKPT_OUT=${CKPT_OUT:-$OUT}; OUT="$RESULTS_ROOT/$out_name" ;;
+  *) CKPT_OUT=${CKPT_OUT:-${CKPT_ROOT%/}/$out_name} ;;
+esac
+OUT=${METRICS_OUT:-$OUT}
+WANDB_RUN_NAME=${WANDB_RUN_NAME:-$out_name}
+# Keep dry runs side-effect free; otherwise capture early launcher errors, too.
+if [[ ${DRY_RUN:-0} != 1 ]]; then
+  source scripts/launch_logging.sh
+  cellect_start_log "$WANDB_RUN_NAME"
 fi
+SAM_MODEL_TYPE=${SAM_MODEL_TYPE:-vit_b}
 NPROC=${NPROC:-1}
 MODE=${MODE:-train}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-1}
 export MKL_NUM_THREADS=${MKL_NUM_THREADS:-1}
 # Also accept the existing Python CLI spelling after the script name.
+SAM_INIT=${SAM_INIT:-pretrained}
 forward_args=("$@")
 for (( i=0; i<${#forward_args[@]}; i++ )); do
   case "${forward_args[i]}" in
+    --sam-init) SAM_INIT=${forward_args[i+1]:-} ;;
+    --sam-init=*) SAM_INIT=${forward_args[i]#*=} ;;
+    --sam-checkpoint) SAM_CKPT=${forward_args[i+1]:-} ;;
+    --sam-checkpoint=*) SAM_CKPT=${forward_args[i]#*=} ;;
     --train-patches-file) TRAIN_FILE=${forward_args[i+1]:-} ;;
     --train-patches-file=*) TRAIN_FILE=${forward_args[i]#*=} ;;
     --val-patches-file|--eval-patches-file) VAL_FILE=${forward_args[i+1]:-} ;;
@@ -39,7 +51,27 @@ if [[ "$MODE" == train && ! -s "$TRAIN_FILE" ]]; then
   exit 1
 fi
 [[ -s "$VAL_FILE" ]] || { echo 'Specify a nonempty VAL_FILE or --val-patches-file/--eval-patches-file.' >&2; exit 1; }
-[[ -f "$SAM_CKPT" ]] || { echo "Missing SAM checkpoint: $SAM_CKPT" >&2; exit 1; }
+case "$SAM_INIT" in
+  random)
+    [[ -z "${SAM_CKPT:-}" ]] || { echo 'Random initialization conflicts with SAM_CKPT/--sam-checkpoint' >&2; exit 2; }
+    sam_weights=(--sam-init random)
+    warmup_ratio=${SAM_WARMUP_RATIO:-0.03}
+    ;;
+  pretrained)
+    if [[ -z "${SAM_CKPT:-}" ]]; then
+      case "$SAM_MODEL_TYPE" in
+        vit_b) SAM_CKPT=/home/czh23/sam_ckpts/sam_vit_b_01ec64.pth ;;
+        vit_l) SAM_CKPT=/home/czh23/sam_ckpts/sam_vit_l_0b3195.pth ;;
+        vit_h) SAM_CKPT=/home/czh23/sam_ckpts/sam_vit_h_4b8939.pth ;;
+        *) echo "Unsupported SAM_MODEL_TYPE=$SAM_MODEL_TYPE" >&2; exit 1 ;;
+      esac
+    fi
+    [[ -f "$SAM_CKPT" ]] || { echo "Missing SAM checkpoint: $SAM_CKPT" >&2; exit 1; }
+    sam_weights=(--sam-checkpoint "$SAM_CKPT")
+    warmup_ratio=${SAM_WARMUP_RATIO:-0}
+    ;;
+  *) echo 'SAM_INIT must be pretrained or random' >&2; exit 2 ;;
+esac
 # Baseline: /data/czh23/ckpts/sam_lupton_half_control_0828/run_config.json
 # Pin the historical training recipe here instead of inheriting Python defaults.
 # Dataset paths/selectors, PSF-EE labels, new mask supervision/geometry, independent
@@ -53,23 +85,23 @@ common=(--mode "$MODE" --data-format zarr --root "$ROOT" --bands all --checkpoin
   --loader-start-method "${LOADER_START_METHOD:-spawn}"
   --pin-memory --persistent-workers --prefetch-factor 2 --seed "${SEED:-7}"
   --device cuda --amp bf16
-  --model-variant sam_per_band --sam-model-type "$SAM_MODEL_TYPE" --sam-checkpoint "$SAM_CKPT"
+  --model-variant sam_per_band --sam-model-type "$SAM_MODEL_TYPE" "${sam_weights[@]}"
   --base-channels 32 --embedding-dim 64 --seg-classes 2
   --no-sam-decoder-film --no-sam-encoder-style-prompt
   --style-prompt-dim 32 --style-adapter-dim 32
   --style-router-temperature 1 --style-router-loss-weight 0.1
   --sam-compile-backend inductor --sam-compile-mode default
   --lr "${LR:-0.0000707}" --sam-encoder-lr "${ENCODER_LR:-0.00001414}"
-  --weight-decay 0.1 --sam-warmup-ratio 0
+  --weight-decay 0.1 --sam-warmup-ratio "$warmup_ratio"
   --sam-lr-drop-fractions 0.7 0.9 --sam-lr-drop-gamma 0.1
   --sam-lr-phase2-epoch 50 --sam-encoder-lr-after 0 --sam-head-lr-after 0
   --freeze-proposal-after-epochs -1
   --confidence-loss-mode ce_hard --confidence-loss-weight "${CONFIDENCE_LOSS_WEIGHT:-1}" --confidence-pos-weight 32
   --confidence-ce-weights 1 4 8 16 32
   --confidence-cumulative-weight "${CONFIDENCE_CUMULATIVE_WEIGHT:-0}"
-  --confidence-score ordinal_expectation --confidence-threshold 2
+  --confidence-score "${CONFIDENCE_SCORE:-ordinal_expectation}"
   --no-use-ordinal-expectation --no-debug-ordinal-expectation
-  --nms-radius 1 --center-refinement integer --center-refinement-radius 1
+  --nms-radius "${NMS_RADIUS:-1}" --center-refinement "${CENTER_REFINEMENT:-integer}" --center-refinement-radius "${CENTER_REFINEMENT_RADIUS:-1}"
   --match-radius 3 --center-tolerance-arcsec 0.5 --pixel-scale-arcsec 0.168
   --no-detection-linking --no-train-detect-ex-link --disable-ex-loss --ignore-mask-during-detection
   --center-loss-weight 0 --seg-loss-weight 0 --seg-loss-stride 1
@@ -104,9 +136,15 @@ common=(--mode "$MODE" --data-format zarr --root "$ROOT" --bands all --checkpoin
   --mask-min-area-px 6 --mask-max-area-ratio 0.8 
   --ddp-static-graph off --ddp-progress-step-mode global --ddp-timeout-minutes 60
   --wandb-project Astro_CELLECT2D_SAM --wandb-log-interval 10
-  --wandb-run-name "${WANDB_RUN_NAME:-cellect_${SAM_MODEL_TYPE}_pred_iou_1002}"
+  --wandb-run-name "$WANDB_RUN_NAME"
   --wandb-mode "${WANDB_MODE:-online}")
+if [[ -n ${CONFIDENCE_THRESHOLD:-} ]]; then common+=(--confidence-threshold "$CONFIDENCE_THRESHOLD"); fi
 if [[ -n "$HSC_ROOT" ]]; then common+=(--hsc-zarr-root "$HSC_ROOT"); fi
+case "${INCLUDE_GRID_GAP_TILES:-0}" in
+  0) common+=(--no-include-grid-gap-tiles) ;;
+  1) common+=(--include-grid-gap-tiles) ;;
+  *) echo 'INCLUDE_GRID_GAP_TILES must be 0 or 1' >&2; exit 2 ;;
+esac
 if [[ -n "$SPACE_ROOT" ]]; then common+=(--space-zarr-root "$SPACE_ROOT"); fi
 case "${SAM_COMPILE:-1}" in
   1|on|true) common+=(--sam-compile) ;;
@@ -141,10 +179,11 @@ case "${ADAM_STATE_LOG:-0}" in
   0|off|false) ;;
   *) echo 'ADAM_STATE_LOG must be 1/0, on/off, or true/false' >&2; exit 1 ;;
 esac
-case "${SAVE_OPTIMIZER_STATE:-0}" in
+case "${SAVE_OPTIMIZER_STATE:-auto}" in
   1|on|true) common+=(--save-optimizer-state) ;;
-  0|off|false) ;;
-  *) echo 'SAVE_OPTIMIZER_STATE must be 1/0, on/off, or true/false' >&2; exit 1 ;;
+  0|off|false) common+=(--no-save-optimizer-state) ;;
+  auto) ;;
+  *) echo 'SAVE_OPTIMIZER_STATE must be 1/0, on/off, true/false, or auto' >&2; exit 1 ;;
 esac
 if [[ -n ${RESUME:-} ]]; then common+=(--resume "$RESUME"); fi
 if [[ -n ${PREDICTION_TRACE_SCRIPT:-} ]]; then
@@ -202,11 +241,15 @@ if [[ -n ${DDP_FIND_UNUSED:-} ]]; then
 fi
 if [[ "$MODE" == train ]]; then
   common+=(--train-patches-file "$TRAIN_FILE" --val-patches-file "$VAL_FILE"
-    --out-dir "$OUT" --epochs "${EPOCHS:-60}"
+    --out-dir "$OUT" --checkpoint-dir "$CKPT_OUT" --epochs "${EPOCHS:-60}"
     --detect-every "${DETECT_EVERY:-3}" --ckpt-interval "${CKPT_INTERVAL:-2}")
+  if [[ -n ${KEEP_EPOCH_CHECKPOINTS:-} ]]; then
+    read -r -a keep_epochs <<< "$KEEP_EPOCH_CHECKPOINTS"
+    for keep_epoch in "${keep_epochs[@]}"; do common+=(--keep-epoch-checkpoint "$keep_epoch"); done
+  fi
 elif [[ "$MODE" == eval ]]; then
   common+=(--eval-patches-file "$VAL_FILE" --out-dir "$OUT/eval"
-    --checkpoint "${CHECKPOINT:-$OUT/best.pt}")
+    --checkpoint "${CHECKPOINT:-$CKPT_OUT/best.pt}")
 else
   echo 'MODE must be train or eval' >&2; exit 1
 fi

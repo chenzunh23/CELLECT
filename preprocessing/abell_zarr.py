@@ -12,6 +12,7 @@ from astropy.table import Table
 from astropy.wcs import WCS
 from .utils.image_level import StoreTask
 from .utils.inputs import make_tile_specs, TileSpec
+from .utils.grid_policy import GRID_POLICY
 from .utils.large_sources import large_source_specs, valid_tile_specs, crop_padded
 from .utils.parent_scaling import fit_parent_rgb, apply_parent_rgb
 from .utils.sky_tiles import reproject_tile
@@ -216,7 +217,7 @@ def _build_parent(args, row):
     from .image_processing import generation_scaling
     signature=dict(scaling=generation_scaling(args, image_log_a=1000., bright_log_a=1000.),
         snr_thresholds=snr_policy_from_args(args,'abell'),uncover=uncover_signature(args,row['band']),jwst_star_protection=star_policy(),source_area_weight_policy=source_area_weight_policy(),confidence_asset=asset,max_invalid_fraction=args.jwst_max_invalid_fraction,
-        stride=368,max_tiles=args.max_tiles,large_only=getattr(args,'large_only',False),
+        stride=368,grid_policy=GRID_POLICY,max_tiles=args.max_tiles,large_only=getattr(args,'large_only',False),
         large_limit=getattr(args,'large_limit',0),cross_boundary_only=getattr(args,'cross_boundary_only',False),
         background_root=args.background_root,sex_detect_thresh=args.sex_detect_thresh,
         sex_minarea=args.sex_minarea,sex_back_size=args.sex_back_size,sex_grow=args.sex_grow,

@@ -7,6 +7,14 @@ import torch
 import torch.distributed as dist
 
 
+def load_cellect_checkpoint(path):
+    """Load a trusted CELLECT checkpoint, including legacy NumPy RNG state."""
+    # Full checkpoints store np.random.get_state(), whose ndarray needs pickle
+    # globals rejected by PyTorch's weights-only unpickler. Never load an
+    # untrusted checkpoint here. The CLI already trusts these model files.
+    return torch.load(path, map_location='cpu', weights_only=False)
+
+
 def records_digest(records):
     return hashlib.sha256('\n'.join(str(r.name) for r in records).encode()).hexdigest()
 
@@ -80,5 +88,9 @@ def atomic_save(payload, path):
     from pathlib import Path
     path=Path(path)
     temporary=path.with_name(path.name+'.tmp')
-    torch.save(payload,temporary)
-    temporary.replace(path)
+    try:
+        torch.save(payload,temporary)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise

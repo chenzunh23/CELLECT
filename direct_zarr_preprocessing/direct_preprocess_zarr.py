@@ -29,7 +29,6 @@ if __package__ in (None, ""):
 
 from astro_cellect2d import astro_zscale_preprocess  # noqa: E402
 from astro_data_preprocessing import (  # noqa: E402
-    TileSpec,
     _band_catalog_path,
     _band_det_path,
     _band_fits_path,
@@ -58,8 +57,8 @@ from astro_data_preprocessing import (  # noqa: E402
     build_pu_runtime_config,
     crop_catalog_for_tile,
     make_pu_dense_targets,
-    make_tile_specs,
 )
+from preprocessing.utils.inputs import TileSpec, make_tile_specs
 from data_filtering.noncoadd_snr import (  # noqa: E402
     classify_clean_by_noncoadd_snr as _classify_clean_by_noncoadd_snr,
     read_lsst_quality_mask as _quality_mask_from_lsst_fits,

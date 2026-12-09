@@ -1,4 +1,6 @@
 __pycache__/
+.tmp_pycache/
+.pytest_cache/
 .vscode/
 .venv/
 tmp/

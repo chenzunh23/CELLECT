@@ -171,14 +171,6 @@ def _ellipse_targets_lowres(
     return (dist <= 1.0).to(dtype=centers_xy.dtype)
 
 
-def _calculate_stability_score(logits: Tensor, *, mask_threshold: float = 0.0, threshold_offset: float = 1.0) -> Tensor:
-    """SAM AMG stability score: IoU between high/low logit thresholds."""
-
-    intersections = (logits > (float(mask_threshold) + float(threshold_offset))).sum(dim=(-1, -2))
-    unions = (logits > (float(mask_threshold) - float(threshold_offset))).sum(dim=(-1, -2))
-    return intersections.to(dtype=logits.dtype) / unions.to(dtype=logits.dtype).clamp_min(1.0)
-
-
 def _soft_stability_score(
     logits: Tensor,
     *,
@@ -333,7 +325,7 @@ def _build_pred_prompt_tensors(
     heatmap_anchors = None
     if 'offset' in flat_outputs:
         from .heatmap import decode
-        found=decode(flat_outputs,threshold if 0<threshold<=1 else .5,1)
+        found=decode(flat_outputs,threshold if 0<threshold<=1 else .5,nms_radius=int(nms_radius))
         heatmap_anchors=[row['anchor_xy'] for row in found]
         pred_list=[row['xy'] for row in found]
     else:
@@ -491,7 +483,7 @@ def _sam_mask_loss_for_prompts(
     weight_stability = float(getattr(weights, "mask_stability", 0.1)) > 0.0
 
     needs_prob = weight_dice or weight_centroid or weight_outside or weight_min_area or weight_max_area or weight_moment
-    needs_target = weight_outside or weight_min_area
+    needs_target = weight_outside
     prob = torch.sigmoid(logits) if needs_prob else None
     t_phase = _mark_mask_timing(
         debug_timing,
@@ -554,7 +546,7 @@ def _sam_mask_loss_for_prompts(
         debug_timing,
         f"{timing_prefix}.target_inter",
         t_phase,
-        enabled=float(target is not None and prob is not None and (weight_dice or weight_outside)),
+        enabled=float(target is not None and prob is not None and weight_outside),
     )
 
     t_phase = _mark_mask_timing(debug_timing, f"{timing_prefix}.dice", t_phase, enabled=float(weight_dice))
@@ -761,22 +753,27 @@ def _sam_mask_loss_for_prompts(
     out['gt_prompts'] = ((kinds != 1) & valid_prompt).sum().to(logits.dtype)
     out['pred_prompts'] = ((kinds == 1) & valid_prompt).sum().to(logits.dtype)
     out['supervised_prompts'] = (labelled & valid_prompt).sum().to(logits.dtype)
-    per_prompt = logits.new_zeros(n)
-    for key, attr in [('dice','mask_dice'), ('bce','mask_bce'), ('centroid','mask_centroid'),
-                      ('moment','mask_moment'),
-                      ('outside','mask_outside'), ('area','mask_min_area'), ('max_area','mask_max_area'),
-                      ('pred_iou','mask_pred_iou'), ('stability','mask_stability')]:
-        q, denom = ((dice_weights, dice_denom) if key == 'dice' else
-                    (bce_weights, bce_denom) if key == 'bce' else
-                    (iou_weights, dice_denom) if key == 'pred_iou' else
-                    (moment_weights,moment_denom) if key == 'moment' else
-                    (geom_weights, geom_denom))
-        per_prompt = per_prompt + float(getattr(weights, attr, 0.0))*selected[key]*q/denom
+    with torch.no_grad():
+        per_prompt = logits.new_zeros(n)
+        for key, attr, default_w in (
+            ('dice', 'mask_dice', 0.0), ('bce', 'mask_bce', 0.0), ('centroid', 'mask_centroid', 0.0),
+            ('moment', 'mask_moment', 0.0), ('outside', 'mask_outside', 0.0), ('area', 'mask_min_area', 0.0),
+            ('max_area', 'mask_max_area', 0.1), ('pred_iou', 'mask_pred_iou', 0.1), ('stability', 'mask_stability', 0.1),
+        ):
+            w = float(getattr(weights, attr, default_w))
+            if w <= 0.0:
+                continue
+            q, denom = ((dice_weights, dice_denom) if key == 'dice' else
+                        (bce_weights, bce_denom) if key == 'bce' else
+                        (iou_weights, dice_denom) if key == 'pred_iou' else
+                        (moment_weights, moment_denom) if key == 'moment' else
+                        (geom_weights, geom_denom))
+            per_prompt = per_prompt + w * selected[key].detach() * q.detach() / denom.detach()
+        out['gt_total'] = per_prompt[kinds != 1].sum()
+        out['pred_total'] = per_prompt[kinds == 1].sum()
     out['group_stats'] = group_statistics(selected, kinds, prompt_weights, labelled,
                                           bce_eligible, instance_quality, supervision_scale,
                                           moment_active=moment_active)
-    out['gt_total'] = per_prompt[kinds != 1].sum()
-    out['pred_total'] = per_prompt[kinds == 1].sum()
     if return_selection:
         out['selected_indices'] = best.detach()
         if target_ious is not None:

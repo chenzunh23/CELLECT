@@ -64,11 +64,51 @@ class TrainingBatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):mask_window(p,'bad',(99,99),0,0,8,8)
 
     def test_grid_counts_and_extent(self):
-        for n,expected in [(4200,121),(4096,100)]:
+        for n,expected in [(4200,121),(4096,121)]:
             specs=make_tile_specs(parent_origin=(0,0),image_shape=(n,n),tile_size=512,stride=368,compare_origin=None)
             self.assertEqual(len(specs),expected)
             self.assertEqual(max(s.x1 for s in specs),n)
         specs=make_tile_specs(parent_origin=(0,0),image_shape=(4096,4096),tile_size=512,stride=512,compare_origin=None)
         self.assertEqual(len(specs),64)
+
+    def test_gap_fill_preserves_legacy_grid_and_covers_both_axes(self):
+        from preprocessing.utils.grid_policy import is_gap_tile
+        old = [*range(0,2945,368),3584]
+        specs=make_tile_specs(parent_origin=(12,34),image_shape=(4096,4096),
+                              tile_size=512,stride=368,compare_origin=None)
+        self.assertEqual([s.name for s in specs[:100]],
+                         [f'grid_r{i:02d}_c{j:02d}_x{x+12}_y{y+34}'
+                          for i,y in enumerate(old) for j,x in enumerate(old)])
+        self.assertTrue(all(is_gap_tile(s.name) for s in specs[100:]))
+        starts=sorted(old+[3312])
+        self.assertEqual({(s.x0-12,s.y0-34) for s in specs},{(x,y) for x in starts for y in starts})
+        self.assertLessEqual(max(np.diff(starts)),512)
+        # A near-single-tile axis historically aligned only its far edge.
+        small=make_tile_specs(parent_origin=(0,0),image_shape=(513,400),
+                              tile_size=512,stride=368,compare_origin=None)
+        self.assertEqual([(s.x0,s.y0) for s in small],[(1,0),(0,0)])
+
+    def test_generated_store_and_comparison_discovery(self):
+        from dataclasses import replace
+        from preprocessing.tests.test_segmentation_zarr import labels, task
+        from preprocessing.build_image_level_zarr import write_classified_patch
+        from astro_train_zarr_data import discover_zarr_image_records
+        from utils.training_config import build_arg_parser
+        # 38 - 16 = 22: legacy starts [0,22] leave six uncovered pixels.
+        image=np.ones((38,38),np.float32)
+        lab=labels();lab.dense=np.zeros(image.shape,np.uint8)
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch('preprocessing.build_image_level_zarr._scale_image_chw',return_value=image[None]):
+                write_classified_patch(replace(task(tmp),stride=12),image,lab)
+            default=build_arg_parser().get_default('include_grid_gap_tiles')
+            self.assertIs(default,False)
+            all_tiles=discover_zarr_image_records(Path(tmp),bands=[])
+            baseline=discover_zarr_image_records(Path(tmp),bands=[],include_grid_gap_tiles=default)
+            self.assertEqual([(t.x0,t.y0) for t in baseline],[(0,0),(22,0),(0,22),(22,22)])
+            self.assertEqual(len(all_tiles),9)
+            observed=np.zeros_like(image,bool)
+            for t in all_tiles:
+                observed[t.y0:t.y0+16,t.x0:t.x0+16]=True
+            self.assertTrue(observed.all())
 
 if __name__=='__main__':unittest.main()

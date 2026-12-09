@@ -178,7 +178,7 @@ def _record_group_name(rec: CutoutRecord) -> str:
         if match:
             group = match.group(1)
             return f"group_{int(group):02d}" if group.isdigit() else group
-        match = re.search(r"__?(group_\d+)(?:\\.zarr|/|#|$)", text)
+        match = re.search(r"__?(group_\d+)(?:\.zarr|/|#|$)", text)
         if match:
             return str(match.group(1))
     return ""

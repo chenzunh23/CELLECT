@@ -18,6 +18,7 @@ from torch.utils.data import Dataset, IterableDataset, Sampler, get_worker_info
 
 from astro_train_data import CutoutRecord, collate_cutouts
 from utils.instance_mask_data import read_instance_targets, flip_instance_targets
+from preprocessing.utils.grid_policy import is_gap_tile
 from utils.cold_zarr import (cold_archive, is_cold_zarr, iter_zarr_stores,
                             read_zarr_file, read_zarr_store_attrs, zarr_store_stem)
 
@@ -484,6 +485,7 @@ def discover_zarr_records(
     *,
     bands: Sequence[str],
     max_records: int | None = None,
+    include_grid_gap_tiles: bool = True,
 ) -> list[CutoutRecord]:
     root = Path(root).expanduser().resolve()
     stores = iter_zarr_stores(root)
@@ -521,6 +523,8 @@ def discover_zarr_records(
         for i in range(n):
             dataset_source = dataset_sources[i] if i < len(dataset_sources) else str(attrs.get("dataset_source", "zarr"))
             tile_name = tile_names[i] if i < len(tile_names) else f"sample_{i:06d}"
+            if not include_grid_gap_tiles and is_gap_tile(tile_name):
+                continue
             name = f"{tract}/{dataset_source}/{patch}/{tile_name}" if tract else f"{dataset_source}/{patch}/{tile_name}"
             records.append(
                 CutoutRecord(
@@ -649,6 +653,7 @@ def discover_zarr_image_records(
     max_records: int | None = None,
     hsc_root: Path | str | None = None,
     space_root: Path | str | None = None,
+    include_grid_gap_tiles: bool = True,
 ) -> list[CutoutRecord]:
     """Discover single-band image-level Zarr samples for SAM detector training."""
 
@@ -681,6 +686,8 @@ def discover_zarr_image_records(
             dataset_source = dataset_sources[i] if i < len(dataset_sources) else str(attrs.get("dataset_source", "zarr"))
             group = groups[i] if i < len(groups) and groups[i] else store_group
             tile_name = tile_names[i] if i < len(tile_names) else f"sample_{i:06d}"
+            if not include_grid_gap_tiles and is_gap_tile(tile_name):
+                continue
             parts = [value for value in (tract, dataset_source, patch, group, band, tile_name) if value]
             record_name='/'.join(parts)
             if record_name in names:

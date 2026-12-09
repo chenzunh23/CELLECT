@@ -261,6 +261,18 @@ eligible unless another dataset filter restricts them.
 
 ## SAM-CELLECT Training
 
+New Zarr builds keep the original grid tile names and append `grid_gap_*`
+windows only when edge alignment would otherwise leave uncovered pixels.
+For a 4096-square parent at size 512 / stride 368, these are the row and
+column at local offset 3312 (21 extra candidates, before quality cuts).
+The comparison trainer excludes these records **before** train/validation
+selection, record limits, and batching, including when using archived Zarr.
+Keep `INCLUDE_GRID_GAP_TILES=0` (default) with `scripts/train_mixed_zarr.sh`.
+Future experiments can opt in with `INCLUDE_GRID_GAP_TILES=1`
+(`--include-grid-gap-tiles`); exact tile selectors and validation guards
+still apply. Existing stores are unchanged; use a fresh generation output
+to materialize the extra windows.
+
 Recommended SAM training command shape:
 
 ```bash
@@ -349,16 +361,31 @@ The confidence objective is CE + 0.25 × cumulative BCE. The cumulative term
 averages the four events `label >= i` (i = 1, …, 4) using the tail probabilities
 of the same five-class softmax. It uses the same valid pixels, Zarr confidence
 weights, GT class weights, and denominator as CE. No label or inference
-change is needed. When enabled, `confidence_ce` and `confidence_cumulative`
-are logged separately (before the outer confidence weight and their mixing).
+change is needed. An active `ce_hard` objective always logs `confidence_ce`;
+with weight 0 it equals `confidence`. When the auxiliary term is enabled,
+`confidence_cumulative` is also logged before applying its mixing coefficient.
+The saved W&B `confidence_components` panels show these series when logged;
+the panels do not enable the loss.
 Use 0 for the unchanged baseline. A full `--resume` must preserve this weight;
 use `--checkpoint` for a new experiment starting from saved model weights.
+
+For reproducing December settings with Bash environment variables and central
+console logs, see [December Bash training](docs/december_bash_training.md).
+For archived November experiments, see [November training recipes](docs/november_training_recipes.md).
 
 For DDP:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 astro_train_eval.py ...
 ```
+
+For a full epoch-boundary resume, use a trusted CELLECT checkpoint with
+`training_state` and keep the original data split, DDP size, effective loader
+length, loss settings, and total epoch budget. To reuse an existing online
+W&B run, set `WANDB_RUN_ID=<id>` and `WANDB_RESUME=must` in the original project
+and entity. Checkpoint restoration is validated before W&B is opened. If W&B
+is ahead of the saved checkpoint, training replays the missing batches locally
+but sends no metrics for steps below W&B's starting step on resume.
 
 `--batch-size` is per rank, so the global batch size is:
 

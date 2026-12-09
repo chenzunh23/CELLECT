@@ -92,19 +92,20 @@ class JWSTTilingTests(unittest.TestCase):
     def test_training_banner_precedes_model_and_gpu_setup(self):
         import contextlib
         import io
-        from types import SimpleNamespace
         import astro_train_eval as entry
-        args=SimpleNamespace(data_format='zarr',root='/unused',hsc_zarr_root=None,
-            space_zarr_root=None,bands=['F115W'],zarr_random_image_batches=True,mask_moment_weight=-1.)
-        parser=SimpleNamespace(parse_args=lambda:args)
+        class ReadyToStart(Exception):
+            pass
+        args = entry.build_arg_parser().parse_args([
+            '--data-format', 'zarr', '--zarr-random-image-batches', '--bands', 'F115W', '--root', '/unused',
+        ])
         text=io.StringIO()
-        with patch.object(entry,'build_arg_parser',return_value=parser), \
+        with patch.object(entry,'_parse_training_args',return_value=args), \
              patch('astro_train_zarr_data._image_store_readers',return_value=iter([])), \
-             patch.object(entry,'_setup_distributed') as gpu, \
+             patch.object(entry,'_setup_distributed',side_effect=ReadyToStart) as gpu, \
              patch.dict('os.environ',{'RANK':'0'}),contextlib.redirect_stdout(text):
-            with self.assertRaisesRegex(ValueError,'mask-moment-weight'):
+            with self.assertRaises(ReadyToStart):
                 entry.main()
-        gpu.assert_not_called()
+        gpu.assert_called_once()
         self.assertTrue(text.getvalue().startswith('[scaling] Training input=stored_zarr_passthrough'))
 
     def test_invalid_threshold_before_fill(self):

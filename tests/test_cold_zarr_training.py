@@ -101,7 +101,7 @@ def _cold_store_equivalence_and_worker_batches():
             band_valid_mask=np.ones(cube.shape, np.uint8), band_segmentation_ids=ids,
             band_segmentation_weight=(ids > 0).astype(np.float32) * .5)
         sparse = dict(tile_x0=np.arange(n), tile_y0=np.zeros(n, np.int16),
-            tile_name=encode_fixed_utf8([f'tile{i}' for i in range(n)], 16),
+            tile_name=encode_fixed_utf8(['grid_gap_r10_c00', 'tile1', 'F115W_grid_gap_r00_c10', 'tile3', 'tile4'], 64),
             source_offsets=np.arange(n+1, dtype=np.int64).repeat(2)[1:-1].reshape(n, 2),
             source_centers=np.full((n, 2), 3., np.float32),
             source_ids=np.full(n, 100004, np.int64),
@@ -133,6 +133,10 @@ def _cold_store_equivalence_and_worker_batches():
                 assert n_image_chunks == 3  # valid mask uses five different chunk IDs
         raw = discover_zarr_image_records(source.parent, bands=['HSC-I'])
         packed = discover_zarr_image_records(dest.parent, bands=['HSC-I'])
+        for directory in (source.parent, dest.parent):
+            compared = discover_zarr_image_records(directory, bands=['HSC-I'],
+                                                   include_grid_gap_tiles=False, max_records=2)
+            assert [r.tile_name for r in compared] == ['tile1', 'tile3']
         assert raw == [replace(p, image_paths=r.image_paths) for p, r in zip(packed, raw)]
         assert len(discover_zarr_image_records(root, hsc_root=dest, bands=['HSC-I'])) == n
         for a, b in zip(ZarrCutoutDataset(raw), ZarrCutoutDataset(packed)):

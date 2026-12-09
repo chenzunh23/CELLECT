@@ -136,6 +136,17 @@ class CumulativeConfidenceTests(unittest.TestCase):
             self.assertEqual(val[key], float(terms[key]))
             self.assertEqual(logs[0][f"loss/{key}"], float(terms[key]))
 
+        logs.clear()
+        common["weights"] = replace(weights, confidence_cumulative_weight=0.)
+        train = run_epoch(model, [batch], optimizer=torch.optim.SGD(model.parameters(), lr=0.),
+                          iteration_log_interval=1, iteration_log_fn=lambda row, _: logs.append(row), **common)
+        val, _ = validate_epoch(model, [batch], compute_detection=False, use_en_postprocess=False,
+                                en_threshold=.5, use_ex_link_postprocess=False, ex_link_threshold=.5,
+                                band_names=("F115W", "F444W"), **common)
+        for metrics, prefix in ((train, ""), (val, ""), (logs[0], "loss/")):
+            self.assertEqual(metrics[f"{prefix}confidence_ce"], metrics[f"{prefix}confidence"])
+            self.assertNotIn(f"{prefix}confidence_cumulative", metrics)
+
     def test_rejects_heatmap_and_legacy(self):
         for mode, out in (("ordinal_legacy", {"confidence": torch.zeros(1, 5, 1, 1)}),
                           ("ce_hard", {"confidence": torch.zeros(1, 1, 1, 1), "offset": True})):

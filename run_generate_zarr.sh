@@ -54,6 +54,8 @@ if [[ -f "$OUT/DIAGNOSTIC_ONLY.json" ]]; then
   echo "Refusing to overwrite preserved diagnostic products: $OUT" >&2
   exit 1
 fi
+source "$PROJECT_ROOT/scripts/launch_logging.sh"
+cellect_start_log "zarr_$(basename -- "$OUT")" "$PROJECT_ROOT"
 mkdir -p "$OUT/logs"
 exec 9>"$OUT/logs/generation.lock"
 flock -n 9 || { echo "Zarr generation already running in $OUT" >&2; exit 1; }
@@ -61,7 +63,6 @@ RUN_ID=$(date +%Y%m%d_%H%M%S)_$$
 printf '%q ' "${command[@]}" > "$OUT/logs/${RUN_ID}_command.txt"
 printf '\n' >> "$OUT/logs/${RUN_ID}_command.txt"
 "$PYTHON" -u -m preprocessing.zarr_preflight \
-  --report "$OUT/logs/${RUN_ID}_preflight.json" "${args[@]}" "$@" \
-  2>&1 | tee "$OUT/logs/${RUN_ID}_preflight.log"
+  --report "$OUT/logs/${RUN_ID}_preflight.json" "${args[@]}" "$@"
 if [[ ${CHECK_ONLY:-0} == 1 ]]; then exit 0; fi
-"${command[@]}" 2>&1 | tee "$OUT/logs/${RUN_ID}_zarr.log"
+"${command[@]}"
