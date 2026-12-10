@@ -104,8 +104,7 @@ class SourceAreaWeightTests(unittest.TestCase):
             shape=torch.ones((2,1,3,96,96),requires_grad=True)
             conf=torch.zeros((2,1,5,96,96),requires_grad=True)
             losses=dense_losses_any(dict(confidence=conf,shape=shape),batch,
-                weights=LossWeights(segmentation_outer_weight=0,confidence_loss_mode='ce_hard',
-                                    center_position=0,shape_geometry_loss='log_spd'),
+                weights=LossWeights(confidence_loss_mode='ce_hard',shape_geometry_loss='log_spd'),
                 device=torch.device('cpu'),center_radius_px=2)
             direct=source_center_shape_loss(shape[:,0],batch['shape_source_centers'],batch['shape_source_values'],
                 batch['shape_source_classes'],source_weights_list=batch['shape_source_weights'],

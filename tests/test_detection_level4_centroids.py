@@ -86,3 +86,15 @@ def test_empty_and_bfloat16_score_export():
     result = detect_centers_with_scores(out, confidence_score='raw', threshold=2.)[0]
     assert result['score'].dtype == np.float32
     assert np.allclose(result['xy'], [[8.5, 6.5]])
+
+
+def test_confidence_detection_ignores_retired_segmentation_logits():
+    out = make_outputs()
+    out['confidence'][0, 4, 6:8, 8:10] = 20.
+    for mode in ('raw', 'cellect', 'ordinal_expectation'):
+        expected = detect_centers(out, confidence_score=mode, threshold=2.)[0]
+        assert len(expected) > 0
+        with_seg = dict(out, seg_logits=torch.zeros(1, 2, 16, 16))
+        with_seg['seg_logits'][:, 0] = 100.
+        actual = detect_centers(with_seg, confidence_score=mode, threshold=2.)[0]
+        np.testing.assert_array_equal(actual, expected)

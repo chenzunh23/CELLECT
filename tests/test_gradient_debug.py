@@ -163,10 +163,8 @@ class GradientDebugTests(unittest.TestCase):
             result=_zero_mask_losses(outputs['confidence'])
             result['total']=outputs['mask_value'].square().mean()
             return result
-        common=dict(device=torch.device('cpu'),weights=weights,triplet_loss_fn=None,
-            triplet_enabled=False,ex_enabled=False,en_enabled=False,matcher_candidate_count=1,
-            matcher_max_anchors_per_band=1,triplet_max_sources_per_group=1,
-            triplet_negative_scope='batch',ex_band_pairs=None,center_radius_px=3,
+        common=dict(device=torch.device('cpu'),weights=weights,
+            center_radius_px=3,
             show_progress=False,mask_loss_interval=2,mask_loss_interval_scale=True)
         with tempfile.TemporaryDirectory() as tmp:
             probe=GradientDebugger(data,records,collate,tmp,interval=1)

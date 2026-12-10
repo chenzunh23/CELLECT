@@ -227,7 +227,7 @@ def test_ordinal_fusion_trains_from_existing_dense_confidence_targets():
     out=decoder(torch.randn(1,1,16,2,2),images=data['image'])
     assert 'offset' not in out and out['confidence'].shape[2]==5
     losses=dense_losses_any(out,data,weights=LossWeights(confidence_loss_mode='ce_hard',
-        center_position=0.,shape_geometry_loss='log_spd'),device=torch.device('cpu'),center_radius_px=3.)
+        shape_geometry_loss='log_spd'),device=torch.device('cpu'),center_radius_px=3.)
     losses['total'].backward()
     assert torch.isfinite(losses['total'])
     assert decoder.confidence_head.weight.grad.abs().sum()>0
@@ -244,18 +244,16 @@ def test_epoch_and_iteration_metrics_preserve_explicit_heatmap_offset():
         def forward(self,image):
             return self.decoder(self.features,images=image)
     model=Tiny();records=[]
-    kwargs=dict(device=torch.device('cpu'),weights=LossWeights(center_position=0.,mask_outer_weight=0.),
-        triplet_loss_fn=None,triplet_enabled=False,ex_enabled=False,en_enabled=False,
-        matcher_candidate_count=1,matcher_max_anchors_per_band=1,triplet_max_sources_per_group=1,
-        triplet_negative_scope='ignore',ex_band_pairs=None,center_radius_px=3.,show_progress=False)
+    kwargs=dict(device=torch.device('cpu'),weights=LossWeights(mask_outer_weight=0.),
+        center_radius_px=3.,show_progress=False)
     train=run_epoch(model,[batch()],optimizer=torch.optim.SGD(model.parameters(),lr=1e-4),
         iteration_log_interval=1,iteration_log_fn=lambda values,step:records.append(values),**kwargs)
     assert train['offset']==train['center'] and train['offset']>0
     assert records[0]['loss/offset']==pytest.approx(train['offset'])
     validation,_=validate_epoch(model,[batch()],compute_detection=False,threshold=.5,nms_radius=1,
         confidence_score='heatmap',use_ordinal_expectation=False,debug_ordinal_expectation=False,
-        center_refinement='integer',center_refinement_radius=1,use_en_postprocess=False,en_threshold=.5,
-        use_ex_link_postprocess=False,ex_link_threshold=.5,band_names=['HSC-I'],**kwargs)
+        center_refinement='integer',center_refinement_radius=1,
+        band_names=['HSC-I'],**kwargs)
     assert validation['offset']==validation['center'] and validation['offset']>0
 
 
@@ -288,7 +286,7 @@ def test_image_fusion_shell_switch_is_independent_of_proposal_mode(tmp_path,prop
     import shlex
     import subprocess
     import sys
-    from astro_train_eval import build_arg_parser
+    from utils.training_config import build_arg_parser
     selector=tmp_path/'patches.txt';selector.write_text('4,5\n')
     checkpoint=tmp_path/'sam.pth';checkpoint.touch()
     env=dict(os.environ)
@@ -309,7 +307,7 @@ def test_image_fusion_shell_switch_is_independent_of_proposal_mode(tmp_path,prop
     ('--image-fusion',True),('--no-image-fusion',False),
     ('--heatmap-image-fusion',True),('--no-heatmap-image-fusion',False)])
 def test_image_fusion_cli_aliases(flag,expected):
-    from astro_train_eval import build_arg_parser
+    from utils.training_config import build_arg_parser
     assert build_arg_parser().parse_args(['--root','/tmp',flag]).heatmap_image_fusion is expected
 
 

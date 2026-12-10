@@ -14,9 +14,8 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data.distributed import DistributedSampler
 
-from astro_train_data import CutoutRecord, collate_cutouts
+from astro_train_data import CutoutRecord
 from astro_train_ops import LossWeights, unwrap_model
 
 
@@ -39,7 +38,7 @@ class _DDPModelWrapper(nn.Module):
             outputs = self._ddp_wrapped_model(image, processing_ids=processing_ids)
         dummy = image.new_zeros(())
         base_model = unwrap_model(self._ddp_wrapped_model)
-        for name in ("EX", "EN", "prompt_encoder", "mask_decoder"):
+        for name in ("prompt_encoder", "mask_decoder"):
             module = getattr(base_model, name, None)
             if module is None:
                 continue
@@ -47,7 +46,7 @@ class _DDPModelWrapper(nn.Module):
                 dummy = dummy + param.sum() * 0.0
         if dummy.requires_grad:
             outputs = dict(outputs)
-            for key in ("confidence", "shape", "seg_logits"):
+            for key in ("confidence", "shape"):
                 if key in outputs:
                     outputs[key] = outputs[key] + dummy
         return outputs
@@ -284,22 +283,6 @@ def record_patch_label(rec: CutoutRecord, root: Path) -> str:
     return label if source == "coadd" else f"{source}:{label}"
 
 
-def loader_kwargs(args: argparse.Namespace, *, shuffle: bool, sampler: DistributedSampler | None = None) -> dict[str, object]:
-    kwargs: dict[str, object] = {
-        "batch_size": args.batch_size,
-        "shuffle": shuffle,
-        "sampler": sampler,
-        "num_workers": args.num_workers,
-        "collate_fn": collate_cutouts,
-        "pin_memory": bool(args.pin_memory),
-    }
-    if int(args.num_workers) > 0:
-        kwargs["persistent_workers"] = bool(args.persistent_workers)
-        kwargs["prefetch_factor"] = max(1, int(args.prefetch_factor))
-        kwargs['multiprocessing_context'] = getattr(args, 'loader_start_method', 'spawn')
-    return kwargs
-
-
 def format_float(value: float, digits: int) -> str:
     if not np.isfinite(value):
         return ""
@@ -517,6 +500,41 @@ def sam_optimizer_param_groups(
     return groups
 
 
+class HoldCosineEpochLR:
+    """Set each group's LR from the one-based training epoch, independently of loader length."""
+
+    def __init__(self, optimizer, hold_epochs, floor_epoch, floor_ratio):
+        if not (1 <= hold_epochs < floor_epoch and 0 < floor_ratio <= 1):
+            raise ValueError("Require 1 <= hold_epochs < floor_epoch and 0 < floor_ratio <= 1")
+        self.optimizer = optimizer
+        self.hold_epochs = hold_epochs
+        self.floor_epoch = floor_epoch
+        self.floor_ratio = floor_ratio
+        for group in optimizer.param_groups:
+            group.setdefault("base_lr", group["lr"])
+        self.set_epoch(1)
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+        t = np.clip((epoch - self.hold_epochs) / (self.floor_epoch - self.hold_epochs), 0., 1.)
+        ratio = self.floor_ratio + (1 - self.floor_ratio) * (1 + np.cos(np.pi * t)) / 2
+        for group in self.optimizer.param_groups:
+            group["lr"] = float(group["base_lr"] * ratio)
+
+    def state_dict(self):
+        return dict(type="hold_cosine", hold_epochs=self.hold_epochs, floor_epoch=self.floor_epoch,
+                    floor_ratio=self.floor_ratio, epoch=self.epoch,
+                    group_base_lrs={g["name"]: g["base_lr"] for g in self.optimizer.param_groups})
+
+    def load_state_dict(self, state):
+        for key in ("type", "hold_epochs", "floor_epoch", "floor_ratio"):
+            if state.get(key) != self.state_dict()[key]:
+                raise ValueError(f"Different cosine schedule in checkpoint: {key}")
+        for group in self.optimizer.param_groups:
+            group["base_lr"] = state["group_base_lrs"][group["name"]]
+        self.set_epoch(state["epoch"])
+
+
 class WarmupStepIterationLR:
     """Iteration-wise linear warmup followed by multiplicative step decay."""
 
@@ -609,8 +627,6 @@ def checkpoint_payload(
     base_model = unwrap_model(model)
     return {
         "model": normalized_state_dict(base_model),
-        "EX": base_model.EX.state_dict() if hasattr(base_model, "EX") else None,
-        "EN": base_model.EN.state_dict() if hasattr(base_model, "EN") else None,
         "model_variant": model_variant,
         "epoch": epoch,
         "args": vars(args),

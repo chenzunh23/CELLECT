@@ -22,7 +22,7 @@ import time
 import numpy as np
 
 from astro_train_zarr_data import PatchZarrReader
-from direct_zarr_preprocessing.zarr_writer import ZarrArrayWriter
+from preprocessing.utils.zarr_writer import ZarrArrayWriter
 from preprocessing.utils.geometry import EllipseGeometry
 from preprocessing.utils.image_level import StoreTask
 from preprocessing.utils.mask_moments import POLICY, moment_eligibility

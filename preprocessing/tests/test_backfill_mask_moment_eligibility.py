@@ -9,7 +9,7 @@ import numpy as np
 from astropy.table import Table
 
 from astro_train_zarr_data import PatchZarrReader
-from direct_zarr_preprocessing.zarr_writer import ZarrGroupWriter
+from preprocessing.utils.zarr_writer import ZarrGroupWriter
 from preprocessing.backfill_mask_moment_eligibility import (
     ARRAY, aligned_flags, commit_flags, process_one, snapshot,
 )
@@ -82,7 +82,7 @@ class BackfillTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             store, labels = fixture(Path(td))
             flags = aligned_flags(PatchZarrReader(store), labels, (100, 200))
-            from direct_zarr_preprocessing.zarr_writer import ZarrArrayWriter
+            from preprocessing.utils.zarr_writer import ZarrArrayWriter
             ZarrArrayWriter(store, ARRAY, shape=flags.shape, chunks=flags.shape, dtype=np.uint8).write_full(flags)
             commit_flags(store, flags, snapshot(store))
             self.assertEqual(PatchZarrReader(store).attrs['mask_moment_policy'], POLICY)

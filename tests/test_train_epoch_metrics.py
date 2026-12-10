@@ -19,8 +19,8 @@ class TrainEpochMetricsTest(unittest.TestCase):
         def dense(outputs, *_args, **_kwargs):
             value = outputs["confidence"].mean()
             return {key: value * scale for key, scale in (
-                ("total", 1.0), ("seg", 0.0), ("confidence", 2.0), ("shape", 3.0),
-                ("center", 0.0), ("small_shape", 0.0), ("style_router", 0.0),
+                ("total", 1.0), ("confidence", 2.0), ("shape", 3.0),
+                ("small_shape", 0.0), ("style_router", 0.0),
             )}
 
         def mask(_model, outputs, *_args, **_kwargs):
@@ -42,17 +42,17 @@ class TrainEpochMetricsTest(unittest.TestCase):
              patch("astro_train_ops.sam_prompt_mask_losses", side_effect=mask):
             metrics = run_epoch(
                 model, loader, optimizer=optimizer, device=torch.device("cpu"),
-                weights=LossWeights(mask_outer_weight=2.0), triplet_loss_fn=None,
-                triplet_enabled=False, ex_enabled=False, en_enabled=False,
-                matcher_candidate_count=1, matcher_max_anchors_per_band=1,
-                triplet_max_sources_per_group=1, triplet_negative_scope="all",
-                ex_band_pairs=None, center_radius_px=1.0, show_progress=False,
+                weights=LossWeights(mask_outer_weight=2.0),
+                center_radius_px=1.0, show_progress=False,
                 iteration_log_interval=1, iteration_log_fn=lambda m, step: logged.append((m, step)),
             )
         self.assertEqual(metrics["total"], 12.0)
         self.assertEqual(metrics["mask"], 4.0)
         self.assertEqual(metrics["confidence"], 8.0)
         self.assertEqual(metrics["offset"], 0.0)
+        for key in ("seg", "center", "triplet", "ex_class", "en_class"):
+            self.assertNotIn(key, metrics)
+            self.assertTrue(all(f"loss/{key}" not in row for row, _ in logged))
         self.assertEqual(metrics["mask_prompts"], 4.0)
         self.assertEqual(metrics["mask_active"], 1.0)
         self.assertEqual([m["loss/total"] for m, _ in logged], [9.0, 18.0])

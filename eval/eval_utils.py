@@ -26,7 +26,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from astro_train_ops import detect_centers_with_scores, model_forward_with_batch_context  # noqa: E402
 from astro_train_zarr_data import PatchZarrReader, discover_zarr_image_records, discover_zarr_records  # noqa: E402
-from data_filtering.sam_input_scaling import (  # noqa: E402
+from preprocessing.utils.sam_input_scaling import (  # noqa: E402
     current_sam_zscore,
     no_first_clip_zscore,
     scale_training_image,

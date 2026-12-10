@@ -8,20 +8,6 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 
-def binary_segmentation_logits(seg_logits: Tensor) -> Tensor:
-    """Return [B,2,H,W] background/foreground logits."""
-
-    if seg_logits.ndim < 4:
-        raise ValueError("seg_logits must have channel dimension")
-    if seg_logits.shape[1] == 2:
-        return seg_logits
-    if seg_logits.shape[1] > 2:
-        bg = seg_logits[:, :1]
-        fg = torch.logsumexp(seg_logits[:, 1:], dim=1, keepdim=True)
-        return torch.cat([bg, fg], dim=1)
-    raise ValueError("binary segmentation requires at least two logits")
-
-
 def log_spd_shape_loss_map(pred: Tensor, target: Tensor, *, min_axis: float = 1e-3) -> Tensor:
     """Squared Log-Euclidean distance between 2D ellipse covariance matrices.
 
@@ -188,24 +174,6 @@ def count_points_in_masks(pred_xy: np.ndarray, masks: Sequence[Optional[Tensor]]
     return count
 
 
-def sample_embeddings_at_centers(outputs: Dict[str, Tensor], centers_list: Sequence[Tensor]) -> Tuple[Tensor, Tensor]:
-    feats: List[Tensor] = []
-    batch_ids: List[Tensor] = []
-    emb = outputs["embedding"]
-    h, w = emb.shape[-2:]
-    for b, centers in enumerate(centers_list):
-        if centers.numel() == 0:
-            continue
-        xy = centers.to(device=emb.device, dtype=torch.long)
-        x = xy[:, 0].clamp(0, w - 1)
-        y = xy[:, 1].clamp(0, h - 1)
-        feats.append(emb[b, :, y, x].transpose(0, 1))
-        batch_ids.append(torch.full((xy.shape[0],), b, dtype=torch.long, device=emb.device))
-    if not feats:
-        return emb.new_zeros((0, emb.shape[1])), emb.new_zeros((0,), dtype=torch.long)
-    return torch.cat(feats, dim=0), torch.cat(batch_ids, dim=0)
-
-
 def sample_map_at_centers(map_tensor: Tensor, centers: Tensor) -> Tensor:
     """Sample [C,H,W] tensor at x,y center coordinates -> [N,C]."""
 
@@ -253,14 +221,6 @@ def cellect_confidence_smooth_2d(logits: Tensor) -> Tensor:
     return F.conv2d(logits.float(), weight.float(), padding=3, groups=logits.shape[1]).to(dtype=logits.dtype)
 
 
-def cellect_foreground_gate_2d(seg_logits: Tensor) -> Tensor:
-    """Reject candidates touching predicted background, matching CELLECT's kflb gate."""
-
-    background = seg_logits.argmax(dim=1) == 0
-    background_near = F.max_pool2d(background.float().unsqueeze(1), kernel_size=3, stride=1, padding=1).squeeze(1) > 0
-    return ~background_near
-
-
 def refine_peak_coordinates(
     score_map: Tensor,
     y: Tensor,
@@ -298,39 +258,6 @@ def refine_peak_coordinates(
         refined_y = (weights * yy.reshape(-1)).sum()
         coords.append(torch.stack((refined_x, refined_y)))
     return torch.stack(coords, dim=0).to(dtype=torch.float32)
-
-
-def nearest_candidate_indices(
-    anchor_xy: Tensor,
-    candidate_xy: Tensor,
-    *,
-    candidate_count: int,
-    exclude_index: Optional[int] = None,
-    positive_mask: Optional[Tensor] = None,
-) -> Tensor:
-    """Return K candidate indices, forcing a positive inside K when present."""
-
-    if candidate_xy.numel() == 0:
-        return candidate_xy.new_empty((0,), dtype=torch.long)
-    dist = torch.linalg.norm(candidate_xy - anchor_xy[None, :], dim=1)
-    if exclude_index is not None and 0 <= exclude_index < dist.shape[0]:
-        dist = dist.clone()
-        dist[int(exclude_index)] = float("inf")
-    finite = torch.isfinite(dist)
-    if not bool(finite.any()):
-        return candidate_xy.new_empty((0,), dtype=torch.long)
-    order = torch.argsort(dist)
-    order = order[torch.isfinite(dist[order])]
-    selected = order[: int(candidate_count)]
-    if positive_mask is not None and bool(positive_mask.any()):
-        pos_order = torch.argsort(dist.masked_fill(~positive_mask, float("inf")))
-        pos_order = pos_order[torch.isfinite(dist[pos_order])]
-        if pos_order.numel() > 0 and not bool((selected == pos_order[0]).any()):
-            if selected.numel() >= int(candidate_count):
-                selected = torch.cat([selected[:-1], pos_order[:1]], dim=0)
-            else:
-                selected = torch.cat([selected, pos_order[:1]], dim=0)
-    return selected
 
 
 def unwrap_model(model: nn.Module) -> nn.Module:

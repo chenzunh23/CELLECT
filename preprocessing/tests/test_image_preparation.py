@@ -8,7 +8,7 @@ from preprocessing.image_processing import (
     BrightRegionConfig, ImagePreparationConfig, ImageProcessingConfig,
     build_bright_components, prepare_image, scale_image_for_training,
 )
-from data_filtering.sam_input_scaling import scale_training_image
+from preprocessing.utils.sam_input_scaling import scale_training_image
 from preprocessing.utils.image import hsc_surface_brightness_factor
 
 

@@ -5,7 +5,7 @@ from utils.detection_metadata import sample_band_name, valid_predictions
 import csv
 import json
 from pathlib import Path
-from typing import Sequence, Tuple
+from typing import Sequence
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -18,10 +18,7 @@ from astro_train_ops import (
     LossWeights,
     active_mask_loss_keys,
     detect_centers,
-    detect_centers_with_en,
-    detect_centers_with_ex_link,
     model_forward_with_batch_context,
-    unwrap_model,
 )
 from utils.train_eval_utils import (
     as_numpy_centers as _as_numpy_centers,
@@ -54,17 +51,10 @@ def _write_eval_sources_csv(
     center_refinement_radius: int,
     match_radius: float,
     pixel_scale_arcsec: float,
-    use_en_postprocess: bool,
-    en_candidate_count: int,
-    en_threshold: float,
-    use_ex_link_postprocess: bool,
-    ex_link_threshold: float,
-    ex_band_pairs: Sequence[Tuple[int, int]] | None,
     band_names: Sequence[str],
     show_progress: bool,
 ) -> int:
     model.eval()
-    base_model = unwrap_model(model)
     rows: list[dict[str, object]] = []
     wcs_cache: dict[tuple[str, int], object] = {}
     source_id = 0
@@ -294,76 +284,8 @@ def _write_eval_sources_csv(
         image = batch["image"].to(device=device, dtype=torch.float32, non_blocking=True)  # type: ignore[union-attr]
         outputs = model_forward_with_batch_context(model, image, batch)
         per_band_outputs = outputs["confidence"].ndim == 5
-        if per_band_outputs and use_ex_link_postprocess and hasattr(base_model, "EX"):
-            pred_list, components_all = detect_centers_with_ex_link(
-                base_model,
-                outputs,
-                threshold=threshold,
-                nms_radius=nms_radius,
-                confidence_score=confidence_score,
-                use_ordinal_expectation=use_ordinal_expectation,
-                debug_ordinal_expectation=debug_ordinal_expectation,
-                match_radius=match_radius,
-                candidate_count=en_candidate_count,
-                ex_threshold=ex_link_threshold,
-                center_refinement=center_refinement,
-                center_refinement_radius=center_refinement_radius,
-                use_en_postprocess=use_en_postprocess,
-                en_threshold=en_threshold,
-                band_pairs=ex_band_pairs,
-            )
-            for item_idx, pred_xy in enumerate(pred_list):
-                pred_arr = np.asarray(pred_xy, dtype=np.float32).reshape(-1, 2)
-                components = components_all[item_idx] if item_idx < len(components_all) else []
-                linked_band_indices: list[int] = []
-                for source_index in range(len(pred_arr)):
-                    component = components[source_index] if source_index < len(components) else {}
-                    members = component.get("members", []) if isinstance(component, dict) else []
-                    linked_band_indices.append(int(members[0][0]) if members else 0)
-                linked_match_infos = [
-                    _match_infos_for_predictions(batch, item_idx, band_idx, pred_arr[idx : idx + 1])[0]
-                    for idx, band_idx in enumerate(linked_band_indices)
-                ]
-                for source_index, xy in enumerate(pred_arr):
-                    component = components[source_index] if source_index < len(components) else {}
-                    members = component.get("members", []) if isinstance(component, dict) else []
-                    band_idx = int(members[0][0]) if members else 0
-                    member_centers = component.get("member_centers", "") if isinstance(component, dict) else ""
-                    member_band_names = []
-                    if isinstance(members, list):
-                        member_band_names = [_band_name(int(item[0]), band_names) for item in members]
-                    append_row(
-                        batch,
-                        item_idx,
-                        "linked",
-                        float(xy[0]),
-                        float(xy[1]),
-                        band_idx=band_idx,
-                        source_index=source_index,
-                        member_count=len(members) if members else 1,
-                        member_bands=",".join(member_band_names),
-                        member_centers=member_centers,
-                        match_info=linked_match_infos[source_index],
-                    )
-            continue
-
         band_count = int(outputs["confidence"].shape[1]) if per_band_outputs else 0
-        if use_en_postprocess and hasattr(base_model, "EN"):
-            pred_list = detect_centers_with_en(
-                base_model,
-                outputs,
-                threshold=threshold,
-                nms_radius=nms_radius,
-                confidence_score=confidence_score,
-                use_ordinal_expectation=use_ordinal_expectation,
-                debug_ordinal_expectation=debug_ordinal_expectation,
-                match_radius=match_radius,
-                candidate_count=en_candidate_count,
-                en_threshold=en_threshold,
-                center_refinement=center_refinement,
-                center_refinement_radius=center_refinement_radius,
-            )
-        elif per_band_outputs:
+        if per_band_outputs:
             pred_list = detect_centers(
                 _flat_per_band_outputs(outputs),
                 threshold=threshold,
@@ -464,7 +386,7 @@ def _write_linking_metrics_json(path: Path, det_metrics: dict[str, object], *, e
     return True
 
 
-def _wandb_epoch_loss_metrics(metrics: dict[str, float], active_weights: LossWeights, *, args, ex_enabled, en_enabled) -> dict[str, float]:
+def _wandb_epoch_loss_metrics(metrics: dict[str, float], active_weights: LossWeights, *, args) -> dict[str, float]:
     filtered: dict[str, float] = {
         "total": float(metrics["total"]),
     }
@@ -473,24 +395,14 @@ def _wandb_epoch_loss_metrics(metrics: dict[str, float], active_weights: LossWei
         for name in ("confidence_ce", "confidence_cumulative"):
             if name in metrics:
                 filtered[name] = float(metrics[name])
-    if float(active_weights.segmentation_outer_weight) > 0.0 and "seg" in metrics:
-        filtered["seg"] = float(metrics["seg"])
     if float(active_weights.shape_outer_weight) > 0.0 and "shape" in metrics:
         filtered["shape"] = float(metrics["shape"])
-    if float(active_weights.center_position) > 0.0 and "center" in metrics:
-        filtered["center"] = float(metrics["center"])
-    if args.proposal_mode=='heatmap' and active_weights.offset_loss_weight>0 and 'center' in metrics:
-        filtered['offset']=float(metrics.get('offset',metrics['center']))
+    if args.proposal_mode=='heatmap' and active_weights.offset_loss_weight>0 and ('offset' in metrics or 'center' in metrics):
+        filtered['offset']=float(metrics['offset'] if 'offset' in metrics else metrics['center'])
     if float(active_weights.small_shape_loss_weight) > 0.0 and "small_shape" in metrics:
         filtered["small_shape"] = float(metrics["small_shape"])
     if float(active_weights.style_router_loss_weight) > 0.0 and "style_router" in metrics:
         filtered["style_router"] = float(metrics["style_router"])
-    if bool(args.enable_triplet) and float(active_weights.triplet_outer_weight) > 0.0 and "triplet" in metrics:
-        filtered["triplet"] = float(metrics["triplet"])
-    if bool(ex_enabled) and float(active_weights.matcher_outer_weight) > 0.0 and "ex_class" in metrics:
-        filtered["ex_class"] = float(metrics["ex_class"])
-    if bool(en_enabled) and float(active_weights.matcher_outer_weight) > 0.0 and "en_class" in metrics:
-        filtered["en_class"] = float(metrics["en_class"])
     active_mask_keys = active_mask_loss_keys(active_weights)
     if float(active_weights.mask_outer_weight) > 0.0 and active_mask_keys and "mask" in metrics:
         filtered["mask"] = float(metrics["mask"])
@@ -538,7 +450,7 @@ def create_prediction_recorder(args, out_dir, *, distributed, world_size):
     return prediction_recorder
 
 
-def wandb_epoch_metrics(record, *, step, weights, args, ex_enabled, en_enabled, run_detect):
+def wandb_epoch_metrics(record, *, step, weights, args, run_detect):
     """Publish epoch metrics using the same loss weights and counts as the local epoch record."""
     predicted = prompt_pred_ratio(record["epoch"], weights)
     metrics = {
@@ -555,8 +467,7 @@ def wandb_epoch_metrics(record, *, step, weights, args, ex_enabled, en_enabled, 
     for name, value in record["proposal_loss_weights"].items():
         metrics[f"proposal/{name}_loss_weight"] = value
     for split in ("train", "val"):
-        active = _wandb_epoch_loss_metrics(record[split], weights, args=args,
-                                          ex_enabled=ex_enabled, en_enabled=en_enabled)
+        active = _wandb_epoch_loss_metrics(record[split], weights, args=args)
         metrics.update({f"{split}/epoch/{key}": value for key, value in active.items()})
     metrics.update({f"lr/epoch/{name}": value for name, value in record["lr_groups"].items()})
     if "lr_schedule" in record:

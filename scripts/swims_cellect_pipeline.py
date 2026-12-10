@@ -203,7 +203,7 @@ def _load_cellect(cellect_root: Path):
         sys.path.insert(0, str(cellect_root))
     from astro_cellect2d import astro_zscale_preprocess
     from astro_train_ops import detect_centers_with_scores, model_forward_with_batch_context
-    from zangetsu_demo.visualize_sam_cellect import (
+    from eval.swims_helpers import (
         _band_outputs,
         _instance_rgb,
         _make_model,

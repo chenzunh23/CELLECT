@@ -19,8 +19,8 @@ from astro_train_ops import (
 
 CLASS_WEIGHTS = (1., 4., 8., 16., 32.)
 CPU = torch.device("cpu")
-CE_ONLY = LossWeights(confidence_loss_mode="ce_hard", segmentation_outer_weight=0.,
-                      shape_outer_weight=0., center_position=0.)
+CE_ONLY = LossWeights(confidence_loss_mode="ce_hard",
+                      shape_outer_weight=0.)
 
 
 class CumulativeConfidenceTests(unittest.TestCase):
@@ -118,18 +118,15 @@ class CumulativeConfidenceTests(unittest.TestCase):
 
         model = Model()
         batch["image"] = torch.zeros((1, 2, 3, 1, 3))
-        common = dict(device=CPU, weights=weights, triplet_loss_fn=None, triplet_enabled=False,
-                      ex_enabled=False, en_enabled=False, matcher_candidate_count=1,
-                      matcher_max_anchors_per_band=1, triplet_max_sources_per_group=1,
-                      triplet_negative_scope="all", ex_band_pairs=None, center_radius_px=3.,
+        common = dict(device=CPU, weights=weights,
+                      center_radius_px=3.,
                       threshold=2., nms_radius=1, confidence_score="ordinal_expectation",
                       use_ordinal_expectation=False, debug_ordinal_expectation=False,
                       center_refinement="integer", center_refinement_radius=1, show_progress=False)
         logs = []
         train = run_epoch(model, [batch], optimizer=torch.optim.SGD(model.parameters(), lr=0.),
                           iteration_log_interval=1, iteration_log_fn=lambda row, _: logs.append(row), **common)
-        val, _ = validate_epoch(model, [batch], compute_detection=False, use_en_postprocess=False,
-                                en_threshold=.5, use_ex_link_postprocess=False, ex_link_threshold=.5,
+        val, _ = validate_epoch(model, [batch], compute_detection=False,
                                 band_names=("F115W", "F444W"), **common)
         for key in ("confidence_ce", "confidence_cumulative"):
             self.assertEqual(train[key], float(terms[key]))
@@ -140,8 +137,7 @@ class CumulativeConfidenceTests(unittest.TestCase):
         common["weights"] = replace(weights, confidence_cumulative_weight=0.)
         train = run_epoch(model, [batch], optimizer=torch.optim.SGD(model.parameters(), lr=0.),
                           iteration_log_interval=1, iteration_log_fn=lambda row, _: logs.append(row), **common)
-        val, _ = validate_epoch(model, [batch], compute_detection=False, use_en_postprocess=False,
-                                en_threshold=.5, use_ex_link_postprocess=False, ex_link_threshold=.5,
+        val, _ = validate_epoch(model, [batch], compute_detection=False,
                                 band_names=("F115W", "F444W"), **common)
         for metrics, prefix in ((train, ""), (val, ""), (logs[0], "loss/")):
             self.assertEqual(metrics[f"{prefix}confidence_ce"], metrics[f"{prefix}confidence"])
@@ -155,7 +151,7 @@ class CumulativeConfidenceTests(unittest.TestCase):
                              confidence_cumulative_weight=.25), device=CPU, center_radius_px=3.)
 
     def test_shell_default_and_opt_in(self):
-        from astro_train_eval import build_arg_parser
+        from utils.training_config import build_arg_parser
 
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as d:

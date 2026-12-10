@@ -1,6 +1,6 @@
 """Fit RGB statistics once on a parent and apply unchanged to centered stamps."""
 import numpy as np
-from data_filtering.sam_input_scaling import (current_sam_zscore, log_single, lupton_single,
+from preprocessing.utils.sam_input_scaling import (current_sam_zscore, log_single, lupton_single,
     unclipped_zscore_input, SCALING_VERSION, scaling_contract)
 
 

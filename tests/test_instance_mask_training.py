@@ -413,9 +413,7 @@ def test_train_and_validation_publish_group_metrics_with_mixed_prompts():
             prompts=vals.new_tensor(n),gt_prompts=(k==0).sum(),pred_prompts=(k==1).sum(),
             group_stats=group_statistics(selected,k,torch.ones(n),k==0,torch.ones(n,dtype=torch.bool),torch.ones(n),1.))
         return out
-    common=dict(device=torch.device('cpu'),weights=w,triplet_loss_fn=None,triplet_enabled=False,
-        ex_enabled=False,en_enabled=False,matcher_candidate_count=1,matcher_max_anchors_per_band=1,
-        triplet_max_sources_per_group=1,triplet_negative_scope='batch',ex_band_pairs=None,
+    common=dict(device=torch.device('cpu'),weights=w,
         center_radius_px=3,epoch_index=10,show_progress=False)
     logs=[]
     with patch.object(ops,'model_forward_with_batch_context',forward),patch.object(ops,'dense_losses_any',dense),patch.object(ops,'sam_prompt_mask_losses',masks):
@@ -423,8 +421,8 @@ def test_train_and_validation_publish_group_metrics_with_mixed_prompts():
             iteration_log_interval=1,iteration_log_fn=lambda d,step:logs.append(d),**common)
         extra=dict(compute_detection=False,threshold=2.,nms_radius=1,confidence_score='ordinal_expectation',
             use_ordinal_expectation=False,debug_ordinal_expectation=False,center_refinement='integer',
-            center_refinement_radius=1,use_en_postprocess=False,en_threshold=.5,
-            use_ex_link_postprocess=False,ex_link_threshold=.5,band_names=['F444W'])
+            center_refinement_radius=1,
+            band_names=['F444W'])
         val,_=ops.validate_epoch(model,batches,**common,**extra)
     for m in [train,val]:
         assert m['mask_gt_count']==1 and m['mask_pred_count']==4

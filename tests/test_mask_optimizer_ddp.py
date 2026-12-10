@@ -37,10 +37,7 @@ def exercise(model, opt, logger=None):
     initial = [p.detach().clone() for p in mask_params]
     kw = dict(optimizer=opt, device=torch.device('cpu'),
               weights=LossWeights(mask_outer_weight=1., mask_loss_warmup_epochs=1),
-              triplet_loss_fn=None, triplet_enabled=False, ex_enabled=False, en_enabled=False,
-              matcher_candidate_count=1, matcher_max_anchors_per_band=1,
-              triplet_max_sources_per_group=1, triplet_negative_scope='ignore',
-              ex_band_pairs=None, center_radius_px=1., show_progress=False,
+              center_radius_px=1., show_progress=False,
               adam_state_logger=logger)
     loader = [{'image': torch.ones(2, 1)}]
     with patch('astro_train_ops.dense_losses_any', dense_loss), patch('astro_train_ops.sam_prompt_mask_losses', mask_loss):

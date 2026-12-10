@@ -12,7 +12,7 @@ from typing import Mapping, Sequence
 
 import numpy as np
 
-from direct_zarr_preprocessing.zarr_writer import ZarrGroupWriter, encode_fixed_utf8, write_json
+from preprocessing.utils.zarr_writer import ZarrGroupWriter, encode_fixed_utf8, write_json
 
 
 @dataclass(frozen=True)

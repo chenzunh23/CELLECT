@@ -12,7 +12,7 @@ from astropy.io import fits
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib-cellect")
 
-from data_filtering.sam_input_scaling import build_bright_mask, scale_training_image, scaling_contract
+from preprocessing.utils.sam_input_scaling import build_bright_mask, scale_training_image, scaling_contract
 from .utils.image import fill_nonfinite_hybrid, hsc_surface_brightness_factor
 
 

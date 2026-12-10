@@ -344,7 +344,7 @@ def run_job(args,row):
     digest=hashlib.sha256()
     for p in sorted(Path(__file__).parent.rglob('*.py'))+sorted((Path(__file__).parent/'assets').glob('*.json')):
         if 'tests' not in p.parts:digest.update(p.read_bytes())
-    digest.update((Path(__file__).parent.parent/'data_filtering/sam_input_scaling.py').read_bytes())
+    digest.update((Path(__file__).parent.parent/'preprocessing/utils/sam_input_scaling.py').read_bytes())
     paths=[]
     snr_metadata = None
     if row['kind']=='cosmos':

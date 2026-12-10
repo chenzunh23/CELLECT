@@ -3,27 +3,20 @@
 from __future__ import annotations
 
 from utils.detection_postprocess import (
-    _confidence_score_at_centers,
     ORDINAL_EXPECTATION_THRESHOLD,
     ORDINAL_EXPECTATION_MERGE_RADIUS,
     _centroid_level4_peaks,
     _merge_close_centers_by_score,
     _compute_detection_peak_maps,
-    en_deduplicate_centers,
-    detect_centers_with_en,
-    detect_centers_with_ex_link,
-    _link_one_multiband_item,
     detect_centers_tensors,
     detect_centers,
     detect_centers_with_scores,
-    build_cellect_style_segmentation,
     _as_center_array,
     build_adjacent_mutual_link_components,
 )
 from utils.detection_metadata import sample_band_name, valid_predictions
 from utils.hang_debug import watch_training_hangs
 
-import json
 import math
 import time
 from contextlib import nullcontext
@@ -43,33 +36,24 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from astro_cellect2d import ordinal_confidence_loss
-from astro_match_eval import matcher_classification_loss as vectorized_matcher_classification_loss
 from sam_backbone.losses import mask_outer_weight_for_epoch, prompt_pred_ratio, sam_prompt_mask_losses
 from sam_backbone.mask_metrics import GROUP_STAT_KEYS, finish_group_metrics
 from utils.eval_metrics_utils import (
     _accumulate_link_metrics,
-    _centers_from_confidence_target,
-    _connected_components_bool,
-    _ellipse_mask_np,
     _evaluate_link_components,
     _finalize_detection_totals,
     _init_candidate_stats_bucket,
     _init_detection_totals,
-    _max_iou_with_labeled_mask,
     _merge_detection_totals,
-    _min_distance_to_points,
     _update_candidate_stats_bucket,
 )
 from utils.train_ops_utils import (
     unwrap_model,
     model_forward_with_batch_context,
-    binary_segmentation_logits as _binary_segmentation_logits,
     count_points_in_masks as _count_points_in_masks,
     flatten_band_centers as _flatten_band_centers,
     flatten_band_masks as _flatten_band_masks,
     flatten_per_band_outputs as _flatten_per_band_outputs,
-    sample_embeddings_at_centers as _sample_embeddings_at_centers,
-    sample_map_at_centers as _sample_map_at_centers,
     shape_regression_loss_map,
 )
 
@@ -80,13 +64,17 @@ def _autocast_context(device: torch.device, amp_dtype: Optional[torch.dtype]):
     return nullcontext()
 
 
+# Ignore these retired fields when comparing saved checkpoint loss weights.
+LEGACY_LOSS_WEIGHT_KEYS = frozenset({
+    "segmentation_binary", "segmentation_outer_weight", "segmentation_loss_stride",
+    "center_position", "triplet_margin", "triplet_outer_weight", "matcher_outer_weight",
+})
+
+
 @dataclass(frozen=True)
 class LossWeights:
     """CELLECT constants carried into the 2D astronomy training loop."""
 
-    segmentation_binary: Tuple[float, float] = (1.0, 32.0)
-    segmentation_outer_weight: float = 1.0
-    segmentation_loss_stride: int = 1
     confidence_outer_weight: float = 1.0
     confidence_pos_weight: float = 32.0
     confidence_loss_mode: str = "ordinal_legacy"
@@ -102,11 +90,7 @@ class LossWeights:
     shape_loss_mode: str = "source_center"
     shape_center_size: int = 3
     shape_geometry_loss: str = "legacy_area_ratio"
-    center_position: float = 1.0
     shape_angle_weight: float = 4.0
-    triplet_margin: float = 0.3
-    triplet_outer_weight: float = 10.0
-    matcher_outer_weight: float = 10.0
     mask_outer_weight: float = 0.0
     mask_loss_warmup_epochs: int = 0
     mask_dice: float = 1.0
@@ -412,47 +396,6 @@ def clear_named_optimizer_group_grads(optimizer: torch.optim.Optimizer, group_na
     return cleared
 
 
-class HardTripletLoss(nn.Module):
-    """CELLECT/Open-ReID style hard triplet loss with margin 0.3.
-
-    Positives are repeated object IDs, usually the same source appearing in
-    overlapping tiles. Negatives can be constrained with group labels; for the
-    HSC single-band setup this keeps negatives inside the same 512x512 image.
-    """
-
-    def __init__(self, margin: float = 0.3) -> None:
-        super().__init__()
-        self.margin_loss = nn.MarginRankingLoss(margin=margin)
-
-    def forward(self, features: Tensor, labels: Tensor, groups: Optional[Tensor] = None) -> Tensor:
-        labels = labels.long()
-        valid = labels > 0
-        if groups is not None:
-            groups = groups.long()
-            groups = groups[valid]
-        features = features[valid]
-        labels = labels[valid]
-        if features.shape[0] < 4 or torch.unique(labels).numel() < 2:
-            return features.sum() * 0.0
-        dist = torch.cdist(features, features, p=2)
-        same = labels[:, None] == labels[None, :]
-        eye = torch.eye(features.shape[0], dtype=torch.bool, device=features.device)
-        pos_mask = same & ~eye
-        neg_mask = ~same
-        if groups is not None:
-            same_group = groups[:, None] == groups[None, :]
-            neg_mask = neg_mask & same_group
-        has_pos = pos_mask.any(dim=1)
-        has_neg = neg_mask.any(dim=1)
-        keep = has_pos & has_neg
-        if not bool(keep.any()):
-            return features.sum() * 0.0
-        dist_ap = dist.masked_fill(~pos_mask, -1.0).max(dim=1).values[keep]
-        dist_an = dist.masked_fill(~neg_mask, float("inf")).min(dim=1).values[keep]
-        target = torch.ones_like(dist_an)
-        return self.margin_loss(dist_an, dist_ap, target)
-
-
 def source_center_shape_loss(
     pred_shape: Tensor,
     centers_list: Sequence[Tensor],
@@ -580,7 +523,9 @@ def dense_losses(
         raise ValueError("confidence_cumulative_weight requires the ordinal ce_hard confidence loss")
     if heatmap:
         from sam_backbone.heatmap import dense_losses as heatmap_losses
-        return heatmap_losses(outputs,batch,weights)
+        losses = heatmap_losses(outputs, batch, weights)
+        losses.pop("seg", None)
+        return losses
     conf_target = batch["confidence"].to(device=device, dtype=torch.long)  # type: ignore[union-attr]
     conf_weight = batch.get("confidence_weight")
     if conf_weight is not None:
@@ -598,40 +543,6 @@ def dense_losses(
     if debug_timer is not None:
         debug_timer("dense.prepare_targets")
 
-    if float(weights.segmentation_outer_weight) <= 0.0 or "seg_logits" not in outputs:
-        seg_loss = outputs["confidence"].sum() * 0.0
-    else:
-        seg_target = (batch["seg"].to(device=device, dtype=torch.long) > 0).long()  # type: ignore[union-attr]
-        seg_loss_weight = batch.get("seg_loss_weight")
-        if seg_loss_weight is not None:
-            seg_loss_weight = seg_loss_weight.to(device=device, dtype=torch.float32)  # type: ignore[union-attr]
-        seg_logits = _binary_segmentation_logits(outputs["seg_logits"])
-        seg_stride = max(1, int(weights.segmentation_loss_stride))
-        if seg_stride > 1:
-            seg_logits = F.avg_pool2d(seg_logits, kernel_size=seg_stride, stride=seg_stride)
-            seg_target = F.max_pool2d(
-                seg_target.unsqueeze(1).to(dtype=torch.float32),
-                kernel_size=seg_stride,
-                stride=seg_stride,
-            ).squeeze(1).to(dtype=torch.long)
-            if seg_loss_weight is not None:
-                seg_loss_weight = F.max_pool2d(
-                    seg_loss_weight.unsqueeze(1),
-                    kernel_size=seg_stride,
-                    stride=seg_stride,
-                ).squeeze(1)
-        seg_weight = torch.tensor(weights.segmentation_binary[:2], device=device, dtype=torch.float32)
-        per_pixel_seg = F.cross_entropy(seg_logits, seg_target, weight=seg_weight, reduction="none")
-        if seg_loss_weight is not None:
-            seg_loss_weight = seg_loss_weight.clamp_min(0.0)
-            if bool((seg_loss_weight > 0).any()):
-                seg_loss = (per_pixel_seg * seg_loss_weight).sum() / seg_loss_weight.sum().clamp_min(1.0)
-            else:
-                seg_loss = per_pixel_seg.sum() * 0.0
-        else:
-            seg_loss = per_pixel_seg.mean()
-    if debug_timer is not None:
-        debug_timer("dense.seg")
     conf_components = {}
     if float(weights.confidence_outer_weight) <= 0.0:
         conf_loss = outputs["confidence"].sum() * 0.0
@@ -714,12 +625,6 @@ def dense_losses(
             raise ValueError(f"shape_loss_mode must be source_center or dense_pixel, got {weights.shape_loss_mode!r}")
     if debug_timer is not None:
         debug_timer("dense.shape")
-    if weights.center_position > 0.0:
-        center_loss = center_localization_loss(outputs, batch["centers"], radius_px=center_radius_px)
-    else:
-        center_loss = torch.tensor(0.0, device=device)
-    if debug_timer is not None:
-        debug_timer("dense.center")
     if float(weights.small_shape_loss_weight) > 0.0:
         small_shape_loss = small_shape_ordinal_suppression_loss(
             outputs,
@@ -735,22 +640,19 @@ def dense_losses(
     if debug_timer is not None:
         debug_timer("dense.small_shape")
     total = (
-        weights.segmentation_outer_weight * seg_loss
-        + weights.confidence_outer_weight * conf_loss
+        weights.confidence_outer_weight * conf_loss
         + weights.shape_outer_weight * shape_loss
-        + weights.center_position * center_loss
         + weights.small_shape_loss_weight * small_shape_loss
     )
     if debug_timer is not None:
         debug_timer("dense.total_combine")
     return {
         "total": total,
-        "seg": seg_loss,
         "confidence": conf_loss,
         **conf_components,
         "shape": shape_loss,
-        "center": center_loss,
         "small_shape": small_shape_loss,
+        "style_router": outputs["confidence"].sum() * 0.0,
     }
 
 
@@ -809,11 +711,6 @@ def dense_losses_any(
             image=batch['image'].reshape(n*b,-1,*batch['image'].shape[-2:]),
             proposal_metadata=[meta for meta in batch.get('proposal_metadata',[{} for _ in range(n)]) for _ in range(b)],
             band_names=[names[j] for names in batch['band_names'] for j in range(b)])
-    if "seg_logits" in outputs:
-        flat_batch["seg"] = batch["band_seg"].reshape(-1, *batch["band_seg"].shape[2:])  # type: ignore[union-attr]
-        flat_batch["seg_loss_weight"] = batch["band_seg_loss_weight"].reshape(
-            -1, *batch["band_seg_loss_weight"].shape[2:]
-        )  # type: ignore[union-attr]
     losses = dense_losses(
         flat_outputs,
         flat_batch,
@@ -850,455 +747,6 @@ def dense_losses_any(
     if debug_timer is not None:
         debug_timer("dense.style_router")
     return losses
-
-
-def center_localization_loss(outputs: Dict[str, Tensor], centers_list: Sequence[Tensor], *, radius_px: float) -> Tensor:
-    """Differentiable center-position loss on the top confidence channel.
-
-    The astronomy data has one 2D catalog center shared by all input bands. This
-    differs from CELLECT microscopy, where the center is a point in 3D space. For
-    each catalog center we take a local window on the highest confidence channel,
-    compute a soft-argmax position, and penalize the offset normalized by the
-    astrometric matching tolerance, by default 0.5 arcsec / 0.168 arcsec per px.
-    """
-
-    conf = outputs["confidence"][:, -1]
-    h, w = conf.shape[-2:]
-    radius = max(float(radius_px), 1e-6)
-    window = max(1, int(math.ceil(radius)))
-    losses: List[Tensor] = []
-    for b, centers in enumerate(centers_list):
-        if centers.numel() == 0:
-            continue
-        centers_f = centers.to(device=conf.device, dtype=conf.dtype)
-        for center in centers_f:
-            cx, cy = center[0], center[1]
-            xi = int(round(float(cx.detach().cpu())))
-            yi = int(round(float(cy.detach().cpu())))
-            x0, x1 = max(0, xi - window), min(w, xi + window + 1)
-            y0, y1 = max(0, yi - window), min(h, yi + window + 1)
-            if x0 >= x1 or y0 >= y1:
-                continue
-            patch = conf[b, y0:y1, x0:x1]
-            prob = F.softmax(patch.reshape(-1), dim=0)
-            xs = torch.arange(x0, x1, device=conf.device, dtype=conf.dtype)
-            ys = torch.arange(y0, y1, device=conf.device, dtype=conf.dtype)
-            yy, xx = torch.meshgrid(ys, xs, indexing="ij")
-            pred_x = (prob * xx.reshape(-1)).sum()
-            pred_y = (prob * yy.reshape(-1)).sum()
-            pred_xy = torch.stack((pred_x, pred_y)) / radius
-            target_xy = torch.stack((cx, cy)) / radius
-            losses.append(F.smooth_l1_loss(pred_xy, target_xy, reduction="sum"))
-    if not losses:
-        return conf.sum() * 0.0
-    return torch.stack(losses).mean()
-
-
-def _sample_multiband_sources(
-    outputs: Dict[str, Tensor],
-    batch: Dict[str, object],
-) -> List[List[Dict[str, Tensor]]]:
-    """Sample per-source features for every item and band.
-
-    Returns a nested list [batch][band] with ``xy``, ``ids``, ``features`` and
-    ``shape`` tensors.  This is the training-time bridge from dense UNet maps to
-    CELLECT-style EX/EN candidate classification.
-    """
-
-    emb = outputs["embedding"]
-    shape = outputs["shape"]
-    if emb.ndim != 5:
-        raise ValueError("multiband source sampling requires outputs with shape [B,C,...]")
-    nested_centers: Sequence[Sequence[Tensor]] = batch["band_centers"]  # type: ignore[assignment]
-    nested_ids: Sequence[Sequence[Tensor]] = batch["band_ids"]  # type: ignore[assignment]
-    sampled: List[List[Dict[str, Tensor]]] = []
-    for b in range(emb.shape[0]):
-        per_band: List[Dict[str, Tensor]] = []
-        for band in range(emb.shape[1]):
-            centers = nested_centers[b][band].to(device=emb.device, dtype=torch.float32)
-            ids = nested_ids[b][band].to(device=emb.device, dtype=torch.long)
-            per_band.append(
-                {
-                    "xy": centers,
-                    "ids": ids,
-                    "features": _sample_map_at_centers(emb[b, band], centers),
-                    "shape": _sample_map_at_centers(shape[b, band], centers),
-                }
-            )
-        sampled.append(per_band)
-    return sampled
-
-
-def _resolve_band_index(bands: Sequence[str], name: str) -> int:
-    """Resolve full band names like HSC-I and short names like I."""
-
-    query = str(name).strip()
-    if not query:
-        raise ValueError("empty band name")
-    for idx, band in enumerate(bands):
-        if str(band) == query:
-            return idx
-    query_upper = query.upper()
-    for idx, band in enumerate(bands):
-        band_upper = str(band).upper()
-        if band_upper == query_upper or band_upper.split("-")[-1] == query_upper:
-            return idx
-    raise ValueError(f"band {name!r} is not in configured bands {list(bands)}")
-
-
-def parse_ex_band_pairs(
-    bands: Sequence[str],
-    *,
-    core_band: str,
-    pair_specs: Optional[Sequence[str]] = None,
-) -> Tuple[Tuple[int, int], ...]:
-    """Build directed EX training pairs.
-
-    Default EX pairs are adjacent bands in both directions.  Explicit specs use
-    ``src:dst`` or ``src->dst``; ``all`` restores every directed cross-band
-    pair and ``core`` uses the legacy core-band-to-all pattern.
-    """
-
-    if len(bands) <= 1:
-        return tuple()
-    specs = [part.strip() for item in (pair_specs or ()) for part in str(item).split(",") if part.strip()]
-    if any(spec.lower() == "all" for spec in specs):
-        return tuple((src, dst) for src in range(len(bands)) for dst in range(len(bands)) if src != dst)
-    if any(spec.lower() == "core" for spec in specs):
-        core_idx = _resolve_band_index(bands, core_band)
-        return tuple((core_idx, dst) for dst in range(len(bands)) if dst != core_idx)
-    pairs: List[Tuple[int, int]] = []
-    if specs:
-        for spec in specs:
-            if "->" in spec:
-                src_name, dst_name = spec.split("->", 1)
-            elif ":" in spec:
-                src_name, dst_name = spec.split(":", 1)
-            else:
-                raise ValueError(f"EX band pair {spec!r} must use src:dst or src->dst")
-            src = _resolve_band_index(bands, src_name)
-            dst = _resolve_band_index(bands, dst_name)
-            if src == dst:
-                raise ValueError(f"EX band pair {spec!r} links a band to itself")
-            pair = (src, dst)
-            if pair not in pairs:
-                pairs.append(pair)
-        return tuple(pairs)
-
-    for src in range(len(bands) - 1):
-        pairs.append((src, src + 1))
-        pairs.append((src + 1, src))
-    return tuple(pairs)
-
-
-def embedding_triplet_loss(
-    outputs: Dict[str, Tensor],
-    batch: Dict[str, object],
-    *,
-    loss_fn: HardTripletLoss,
-    max_sources_per_group: int = 0,
-    negative_scope: str = "tile",
-) -> Tensor:
-    def _loss_with_optional_source_filter(features: Tensor, labels: Tensor, groups: Tensor) -> Tensor:
-        if max_sources_per_group > 0:
-            features, labels, groups = _filter_triplet_sources(
-                features,
-                labels,
-                groups,
-                max_sources_per_group=max_sources_per_group,
-            )
-            if features.shape[0] == 0:
-                return outputs["embedding"].sum() * 0.0
-        if negative_scope == "tile":
-            loss_groups: Optional[Tensor] = groups
-        elif negative_scope == "batch":
-            loss_groups = None
-        else:
-            raise ValueError(f"unknown triplet negative scope: {negative_scope}")
-        return loss_fn(features, labels, groups=loss_groups)
-
-    if outputs["embedding"].ndim == 5:
-        sampled = _sample_multiband_sources(outputs, batch)
-        features: List[Tensor] = []
-        labels: List[Tensor] = []
-        groups: List[Tensor] = []
-        for batch_idx, per_item in enumerate(sampled):
-            for band in per_item:
-                if band["features"].numel() == 0:
-                    continue
-                features.append(band["features"])
-                labels.append(band["ids"])
-                groups.append(torch.full((band["ids"].shape[0],), batch_idx, dtype=torch.long, device=band["ids"].device))
-        if not features:
-            return outputs["embedding"].sum() * 0.0
-        return _loss_with_optional_source_filter(
-            torch.cat(features, dim=0),
-            torch.cat(labels, dim=0),
-            torch.cat(groups, dim=0),
-        )
-
-    features, batch_ids = _sample_embeddings_at_centers(outputs, batch["centers"])  # type: ignore[arg-type]
-    labels_list = [ids.to(device=features.device, dtype=torch.long) for ids in batch["ids"]]  # type: ignore[index]
-    if not labels_list:
-        return outputs["embedding"].sum() * 0.0
-    labels = torch.cat(labels_list, dim=0)
-    if labels.shape[0] != features.shape[0]:
-        return outputs["embedding"].sum() * 0.0
-    return _loss_with_optional_source_filter(features, labels, batch_ids)
-
-
-def _filter_triplet_sources(
-    features: Tensor,
-    labels: Tensor,
-    groups: Tensor,
-    *,
-    max_sources_per_group: int,
-) -> Tuple[Tensor, Tensor, Tensor]:
-    """Limit triplet mining to a random subset of source IDs per image/group.
-
-    The expensive part of hard triplet mining is the all-pairs ``cdist``.  This
-    sampler keeps at most ``max_sources_per_group`` unique positive labels inside
-    each group, while retaining every feature row for the selected labels.  For
-    multi-band data that means G/R/I embeddings of the same source remain
-    together, so cross-band positive pairs are not accidentally split.
-    """
-
-    if features.shape[0] == 0 or max_sources_per_group <= 0:
-        return features, labels, groups
-    labels = labels.long()
-    groups = groups.long()
-    keep = torch.zeros(labels.shape[0], dtype=torch.bool, device=labels.device)
-    valid = labels > 0
-    all_labels, all_counts = torch.unique(labels[valid], return_counts=True) if bool(valid.any()) else (labels[:0], labels[:0])
-    repeated_labels = all_labels[all_counts > 1]
-    for group in torch.unique(groups):
-        in_group = valid & (groups == group)
-        if not bool(in_group.any()):
-            continue
-        unique_labels = torch.unique(labels[in_group])
-        limit = int(max_sources_per_group)
-        if unique_labels.numel() > limit:
-            priority = unique_labels[torch.isin(unique_labels, repeated_labels)]
-            other = unique_labels[~torch.isin(unique_labels, repeated_labels)]
-            if priority.numel() >= limit:
-                order = torch.randperm(priority.numel(), device=labels.device)[:limit]
-                unique_labels = priority[order]
-            else:
-                take_other = limit - int(priority.numel())
-                if other.numel() > take_other:
-                    other = other[torch.randperm(other.numel(), device=labels.device)[:take_other]]
-                unique_labels = torch.cat([priority, other], dim=0)
-        keep |= in_group & torch.isin(labels, unique_labels)
-    return features[keep], labels[keep], groups[keep]
-
-
-@torch.no_grad()
-def generate_pu_pseudo_labels(
-    model: nn.Module,
-    loader: DataLoader,
-    *,
-    device: torch.device,
-    epoch: int,
-    total_epochs: int,
-    output_path: Path,
-    band_names: Sequence[str],
-    score_percentile_start: float = 99.0,
-    score_percentile_end: float = 60.0,
-    min_center_distance_px: float = 3.0,
-    clean_iou_threshold: float = 0.33,
-    axis_ratio_min: float = 0.1,
-    nms_radius: int = 1,
-    confidence_score: str = "cellect",
-    use_ordinal_expectation: bool = False,
-    debug_ordinal_expectation: bool = False,
-    ellipse_sigma: float = 1.0,
-    max_pseudo_per_record_band: int = 512,
-    show_progress: bool = True,
-) -> Dict[str, object]:
-    """Run detection and write high-confidence PU self-training pseudo labels.
-
-    Candidates are thresholded by a percentile schedule from p99 to p60,
-    are required to be farther than ``min_center_distance_px`` from existing
-    clean/center_only centers, have IoU < ``clean_iou_threshold`` with the clean
-    mask, and have ``minor / major > axis_ratio_min``.
-    """
-
-    model.eval()
-    epoch_number = int(epoch) + 1
-    progress = 0.0 if total_epochs <= 1 else min(max(float(epoch) / float(total_epochs - 1), 0.0), 1.0)
-    percentile = float(score_percentile_start) + (float(score_percentile_end) - float(score_percentile_start)) * progress
-    percentile = float(np.clip(percentile, 0.0, 100.0))
-    raw_items: List[Dict[str, object]] = []
-    all_scores: List[float] = []
-
-    for batch in tqdm(loader, desc="pu-pseudo-detect", leave=False, disable=not show_progress):
-        images = batch["image"].to(device=device, dtype=torch.float32, non_blocking=True)  # type: ignore[union-attr]
-        outputs = model_forward_with_batch_context(model, images, batch)
-        if outputs["seg_logits"].ndim == 5:
-            flat_outputs = _flatten_per_band_outputs(outputs)
-            detection_items = detect_centers_with_scores(
-                flat_outputs,
-                threshold=-float("inf"),
-                nms_radius=nms_radius,
-                confidence_score=confidence_score,
-                use_ordinal_expectation=use_ordinal_expectation,
-                debug_ordinal_expectation=debug_ordinal_expectation,
-            )
-            batch_size = int(outputs["seg_logits"].shape[0])
-            band_count = int(outputs["seg_logits"].shape[1])
-            flat_shape = flat_outputs["shape"].detach().cpu()
-            for flat_idx, item in enumerate(detection_items):
-                rec_idx = flat_idx // band_count
-                band_idx = flat_idx % band_count
-                if rec_idx >= batch_size:
-                    continue
-                record_name = str(batch["name"][rec_idx])  # type: ignore[index]
-                clean_mask = batch["band_clean_mask"][rec_idx][band_idx].detach().cpu().numpy().astype(bool)  # type: ignore[index]
-                clean_label_map, clean_label_areas = _connected_components_bool(clean_mask)
-                existing_centers = _centers_from_confidence_target(batch["band_confidence"][rec_idx][band_idx])  # type: ignore[index]
-                h, w = clean_mask.shape
-                xy = np.asarray(item["xy"], dtype=np.float32)
-                score = np.asarray(item["score"], dtype=np.float32)
-                for cand_idx, (center_xy, score_value) in enumerate(zip(xy, score)):
-                    x, y = float(center_xy[0]), float(center_xy[1])
-                    xi, yi = int(round(x)), int(round(y))
-                    if xi < 0 or yi < 0 or xi >= w or yi >= h:
-                        continue
-                    major = float(flat_shape[flat_idx, 0, yi, xi]) if flat_shape.shape[1] >= 1 else 1.5
-                    minor = float(flat_shape[flat_idx, 1, yi, xi]) if flat_shape.shape[1] >= 2 else major
-                    theta = float(flat_shape[flat_idx, 2, yi, xi]) if flat_shape.shape[1] >= 3 else 0.0
-                    axis_ratio = min(abs(minor), abs(major)) / max(abs(minor), abs(major), 1e-6)
-                    if not np.isfinite(axis_ratio) or axis_ratio <= float(axis_ratio_min):
-                        continue
-                    min_dist = _min_distance_to_points(center_xy, existing_centers)
-                    if min_dist <= float(min_center_distance_px):
-                        continue
-                    pred_mask = _ellipse_mask_np((h, w), x, y, major, minor, theta, ellipse_sigma=ellipse_sigma)
-                    pred_area = int(pred_mask.sum())
-                    if pred_area <= 0:
-                        continue
-                    clean_iou = _max_iou_with_labeled_mask(pred_mask, clean_label_map, clean_label_areas)
-                    if clean_iou >= float(clean_iou_threshold):
-                        continue
-                    item_dict = {
-                        "record": record_name,
-                        "band": str(band_names[band_idx]) if band_idx < len(band_names) else f"band{band_idx}",
-                        "band_index": int(band_idx),
-                        "x": x,
-                        "y": y,
-                        "score": float(score_value),
-                        "major": major,
-                        "minor": minor,
-                        "theta": theta,
-                        "axis_ratio": float(axis_ratio),
-                        "min_existing_center_distance_px": min_dist,
-                        "clean_iou": clean_iou,
-                        "source": "pu_self_training",
-                        "epoch": epoch_number,
-                    }
-                    raw_items.append(item_dict)
-                    all_scores.append(float(score_value))
-        else:
-            detection_items = detect_centers_with_scores(
-                outputs,
-                threshold=-float("inf"),
-                nms_radius=nms_radius,
-                confidence_score=confidence_score,
-                use_ordinal_expectation=use_ordinal_expectation,
-                debug_ordinal_expectation=debug_ordinal_expectation,
-            )
-            shape_cpu = outputs["shape"].detach().cpu()
-            for rec_idx, item in enumerate(detection_items):
-                record_name = str(batch["name"][rec_idx])  # type: ignore[index]
-                clean_mask = batch["clean_mask"][rec_idx].detach().cpu().numpy().astype(bool)  # type: ignore[index]
-                clean_label_map, clean_label_areas = _connected_components_bool(clean_mask)
-                existing_centers = _centers_from_confidence_target(batch["confidence"][rec_idx])  # type: ignore[index]
-                h, w = clean_mask.shape
-                xy = np.asarray(item["xy"], dtype=np.float32)
-                score = np.asarray(item["score"], dtype=np.float32)
-                for center_xy, score_value in zip(xy, score):
-                    x, y = float(center_xy[0]), float(center_xy[1])
-                    xi, yi = int(round(x)), int(round(y))
-                    if xi < 0 or yi < 0 or xi >= w or yi >= h:
-                        continue
-                    major = float(shape_cpu[rec_idx, 0, yi, xi]) if shape_cpu.shape[1] >= 1 else 1.5
-                    minor = float(shape_cpu[rec_idx, 1, yi, xi]) if shape_cpu.shape[1] >= 2 else major
-                    theta = float(shape_cpu[rec_idx, 2, yi, xi]) if shape_cpu.shape[1] >= 3 else 0.0
-                    axis_ratio = min(abs(minor), abs(major)) / max(abs(minor), abs(major), 1e-6)
-                    if not np.isfinite(axis_ratio) or axis_ratio <= float(axis_ratio_min):
-                        continue
-                    min_dist = _min_distance_to_points(center_xy, existing_centers)
-                    if min_dist <= float(min_center_distance_px):
-                        continue
-                    pred_mask = _ellipse_mask_np((h, w), x, y, major, minor, theta, ellipse_sigma=ellipse_sigma)
-                    pred_area = int(pred_mask.sum())
-                    if pred_area <= 0:
-                        continue
-                    clean_iou = _max_iou_with_labeled_mask(pred_mask, clean_label_map, clean_label_areas)
-                    if clean_iou >= float(clean_iou_threshold):
-                        continue
-                    item_dict = {
-                        "record": record_name,
-                        "band": "__primary__",
-                        "band_index": -1,
-                        "x": x,
-                        "y": y,
-                        "score": float(score_value),
-                        "major": major,
-                        "minor": minor,
-                        "theta": theta,
-                        "axis_ratio": float(axis_ratio),
-                        "min_existing_center_distance_px": min_dist,
-                        "clean_iou": clean_iou,
-                        "source": "pu_self_training",
-                        "epoch": epoch_number,
-                    }
-                    raw_items.append(item_dict)
-                    all_scores.append(float(score_value))
-
-    score_threshold = float(np.percentile(np.asarray(all_scores, dtype=np.float32), percentile)) if all_scores else float("inf")
-    by_record: Dict[str, Dict[str, List[Dict[str, object]]]] = {}
-    kept = 0
-    counts_by_record_band: Dict[Tuple[str, str], int] = {}
-    for item in sorted(raw_items, key=lambda row: float(row["score"]), reverse=True):
-        if float(item["score"]) < score_threshold:
-            continue
-        key = (str(item["record"]), str(item["band"]))
-        count = counts_by_record_band.get(key, 0)
-        if count >= int(max_pseudo_per_record_band):
-            continue
-        counts_by_record_band[key] = count + 1
-        record_bucket = by_record.setdefault(str(item["record"]), {})
-        band_bucket = record_bucket.setdefault(str(item["band"]), [])
-        band_bucket.append(item)
-        kept += 1
-
-    payload = {
-        "version": 1,
-        "epoch": epoch_number,
-        "percentile": percentile,
-        "score_threshold": score_threshold,
-        "raw_candidates": len(raw_items),
-        "kept": kept,
-        "filters": {
-            "min_center_distance_px": float(min_center_distance_px),
-            "clean_iou_threshold": float(clean_iou_threshold),
-            "axis_ratio_min": float(axis_ratio_min),
-            "ellipse_sigma": float(ellipse_sigma),
-        },
-        "bands": [str(band) for band in band_names],
-        "by_record": by_record,
-    }
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    return {
-        "path": str(output_path),
-        "epoch": epoch_number,
-        "percentile": percentile,
-        "score_threshold": score_threshold,
-        "raw_candidates": len(raw_items),
-        "kept": kept,
-    }
 
 
 def match_points(pred_xy: np.ndarray, gt_xy: np.ndarray, radius: float) -> Tuple[int, int, int]:
@@ -1383,12 +831,6 @@ def _update_detection_totals(
     center_refinement: str,
     center_refinement_radius: int,
     match_radius: float,
-    use_en_postprocess: bool,
-    en_candidate_count: int,
-    en_threshold: float,
-    use_ex_link_postprocess: bool,
-    ex_link_threshold: float,
-    ex_band_pairs: Optional[Sequence[Tuple[int, int]]],
     band_names: Sequence[str],
     detection_linking: bool = False,
     collect_candidate_stats: bool = False,
@@ -1413,55 +855,7 @@ def _update_detection_totals(
 
     candidate_debug: Dict[str, object] = {}
 
-    if use_en_postprocess and hasattr(base_model, "EN"):
-        if bool(collect_candidate_stats):
-            candidate_outputs = _flatten_per_band_outputs(outputs) if per_band_outputs else outputs
-            _, _, candidate_debug = _compute_detection_peak_maps(
-                candidate_outputs,
-                threshold=threshold,
-                nms_radius=nms_radius,
-                confidence_score=confidence_score,
-                use_ordinal_expectation=use_ordinal_expectation,
-                debug_ordinal_expectation=debug_ordinal_expectation,
-            )
-        pred_list = detect_centers_with_en(
-            base_model,
-            outputs,
-            threshold=threshold,
-            nms_radius=nms_radius,
-            confidence_score=confidence_score,
-            use_ordinal_expectation=use_ordinal_expectation,
-            debug_ordinal_expectation=debug_ordinal_expectation,
-            center_refinement=center_refinement,
-            center_refinement_radius=center_refinement_radius,
-            match_radius=match_radius,
-            candidate_count=en_candidate_count,
-            en_threshold=en_threshold,
-        )
-        gt_list = _flatten_band_centers(batch["band_centers"]) if per_band_outputs else batch["centers"]  # type: ignore[arg-type]
-        band_indices = [idx % band_count for idx in range(len(pred_list))] if band_count else [None for _ in pred_list]
-        clean_masks = (
-            _flatten_band_masks(batch["band_clean_mask"])  # type: ignore[arg-type]
-            if per_band_outputs and "band_clean_mask" in batch
-            else ([item for item in batch["clean_mask"]] if "clean_mask" in batch else [None for _ in pred_list])  # type: ignore[index]
-        )
-        background_masks = (
-            _flatten_band_masks(batch["band_background_mask"])  # type: ignore[arg-type]
-            if per_band_outputs and "band_background_mask" in batch
-            else ([item for item in batch["background_mask"]] if "background_mask" in batch else [None for _ in pred_list])  # type: ignore[index]
-        )
-        ordinary_base = (
-            _flatten_band_centers(batch["band_ignore_centers"])  # type: ignore[arg-type]
-            if per_band_outputs and "band_ignore_centers" in batch
-            else (batch["ignore_centers"] if "ignore_centers" in batch else _empty_center_list(len(pred_list)))  # type: ignore[assignment]
-        )
-        strict_ignore_list = (
-            _flatten_band_centers(batch["band_strict_ignore_centers"])  # type: ignore[arg-type]
-            if per_band_outputs and "band_strict_ignore_centers" in batch
-            else (batch["strict_ignore_centers"] if "strict_ignore_centers" in batch else _empty_center_list(len(pred_list)))  # type: ignore[assignment]
-        )
-        ordinary_ignore_list = _merge_center_lists(ordinary_base, strict_ignore_list)
-    elif per_band_outputs:
+    if per_band_outputs:
         flat_outputs = _flatten_per_band_outputs(outputs)
         if bool(collect_candidate_stats):
             _, _, candidate_debug = _compute_detection_peak_maps(
@@ -1657,8 +1051,7 @@ def _update_detection_totals(
 
     linking_active = bool(detection_linking and per_band_outputs and band_count > 1)
     totals["linking_enabled"] = bool(totals.get("linking_enabled", False) or linking_active)
-    ex_link_active = bool(linking_active and use_ex_link_postprocess and hasattr(base_model, "EX"))
-    if linking_active and not ex_link_active:
+    if linking_active:
         nested_band_centers: Sequence[Sequence[Tensor]] = batch["band_centers"]  # type: ignore[assignment]
         nested_band_ids: Sequence[Sequence[Tensor]] = batch["band_ids"]  # type: ignore[assignment]
         merged_centers_list: Sequence[Tensor] = batch["centers"]  # type: ignore[assignment]
@@ -1690,54 +1083,6 @@ def _update_detection_totals(
             )
             _accumulate_link_metrics(link_metrics_total, item_metrics)
 
-    if ex_link_active:
-        linked_pred_list, components_all = detect_centers_with_ex_link(
-            base_model,
-            outputs,
-            threshold=threshold,
-            nms_radius=nms_radius,
-            confidence_score=confidence_score,
-            use_ordinal_expectation=use_ordinal_expectation,
-            debug_ordinal_expectation=debug_ordinal_expectation,
-            center_refinement=center_refinement,
-            center_refinement_radius=center_refinement_radius,
-            match_radius=match_radius,
-            candidate_count=en_candidate_count,
-            ex_threshold=ex_link_threshold,
-            use_en_postprocess=use_en_postprocess,
-            en_threshold=en_threshold,
-            band_pairs=ex_band_pairs,
-        )
-        linked_gt_list = batch["centers"]  # type: ignore[assignment]
-        for pred_xy, gt_xy in zip(linked_pred_list, linked_gt_list):
-            t, f, n = match_points(pred_xy, gt_xy.numpy().astype(np.float32), match_radius)
-            totals["linked_tp"] = int(totals["linked_tp"]) + int(t)
-            totals["linked_fp"] = int(totals["linked_fp"]) + int(f)
-            totals["linked_fn"] = int(totals["linked_fn"]) + int(n)
-
-        nested_band_centers: Sequence[Sequence[Tensor]] = batch["band_centers"]  # type: ignore[assignment]
-        nested_band_ids: Sequence[Sequence[Tensor]] = batch["band_ids"]  # type: ignore[assignment]
-        merged_centers_list: Sequence[Tensor] = batch["centers"]  # type: ignore[assignment]
-        merged_ids_list: Sequence[Tensor] = batch["ids"]  # type: ignore[assignment]
-        nested_band_rejected_ids: Optional[Sequence[Sequence[Tensor]]] = batch.get("band_rejected_ids")  # type: ignore[assignment,union-attr]
-        link_metrics_total = totals["link_metrics_total"]
-        assert isinstance(link_metrics_total, dict)
-        for item_idx, components in enumerate(components_all):
-            item_metrics = _evaluate_link_components(
-                components,
-                nested_band_centers[item_idx],
-                nested_band_ids[item_idx],
-                match_radius=match_radius,
-                band_names=band_names,
-                merged_centers=merged_centers_list[item_idx],
-                merged_ids=merged_ids_list[item_idx],
-                band_rejected_ids=(
-                    nested_band_rejected_ids[item_idx] if nested_band_rejected_ids is not None else None
-                ),
-            )
-            _accumulate_link_metrics(link_metrics_total, item_metrics)
-
-
 @watch_training_hangs
 def run_epoch(
     model: nn.Module,
@@ -1746,15 +1091,6 @@ def run_epoch(
     optimizer: Optional[torch.optim.Optimizer],
     device: torch.device,
     weights: LossWeights,
-    triplet_loss_fn: HardTripletLoss,
-    triplet_enabled: bool,
-    ex_enabled: bool,
-    en_enabled: bool,
-    matcher_candidate_count: int,
-    matcher_max_anchors_per_band: int,
-    triplet_max_sources_per_group: int,
-    triplet_negative_scope: str,
-    ex_band_pairs: Optional[Sequence[Tuple[int, int]]],
     center_radius_px: float,
     epoch_index: int = 0,
     threshold: float = 2.0,
@@ -1789,16 +1125,11 @@ def run_epoch(
     base_model = unwrap_model(model)
     sums: Dict[str, float] = {
         "total": 0.0,
-        "seg": 0.0,
         "confidence": 0.0,
         "shape": 0.0,
-        "center": 0.0,
         "offset": 0.0,
         "small_shape": 0.0,
         "style_router": 0.0,
-        "triplet": 0.0,
-        "ex_class": 0.0,
-        "en_class": 0.0,
         "mask": 0.0,
         "mask_gt": 0.0,
         "mask_pred": 0.0,
@@ -1828,6 +1159,7 @@ def run_epoch(
     # (or even once per batch when iteration logging is disabled).
     metric_sums = torch.zeros(len(scalar_metric_keys) + len(GROUP_STAT_KEYS), device=device, dtype=torch.float64)
     count = 0
+    heatmap_metrics = False
     rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
     debug_start = int(debug_batch_start)
     debug_end = int(debug_batch_end) if int(debug_batch_end) >= 0 else debug_start
@@ -1925,12 +1257,6 @@ def run_epoch(
         center_refinement=center_refinement, center_refinement_radius=center_refinement_radius,
         ellipse_sigma=ellipse_sigma, detect_centers_fn=detect_centers_tensors,
     )
-    triplet_loss = partial(embedding_triplet_loss, loss_fn=triplet_loss_fn,
-                           max_sources_per_group=triplet_max_sources_per_group, negative_scope=triplet_negative_scope)
-    matcher_loss = partial(vectorized_matcher_classification_loss, candidate_count=matcher_candidate_count,
-                           offset_scale=center_radius_px, max_anchors_per_band=matcher_max_anchors_per_band)
-    ex_loss = partial(matcher_loss, mode="ex", band_pairs=ex_band_pairs)
-    en_loss = partial(matcher_loss, mode="en")
     step_scale = max(1, int(global_step_scale))
     progress = tqdm(
         total=len(loader) * step_scale,
@@ -2012,32 +1338,6 @@ def run_epoch(
             t_mask_loss = time.perf_counter()
             _phase_debug(debug_print, "mask_loss", t_mask_loss - t_dense_loss)
             total = total + float(effective_mask_outer_weight) * float(mask_weight_scale) * mask_losses["total"]
-            if training and "embedding" in outputs:
-                # Keep the embedding branch visible to DDP when triplet/EX/EN losses are disabled.
-                total = total + outputs["embedding"].sum() * 0.0
-
-            extra_debug_timer = _make_debug_timer(debug_print)
-            triplet = total.new_tensor(0.0)
-            if triplet_enabled:
-                triplet = triplet_loss(outputs, batch)
-                total = total + weights.triplet_outer_weight * triplet
-            if extra_debug_timer is not None:
-                extra_debug_timer("extra.triplet")
-
-            ex_class = total.new_tensor(0.0)
-            if ex_enabled and hasattr(base_model, "EX") and image.shape[1] > 1:
-                ex_class = ex_loss(base_model.EX, outputs, batch)
-                total = total + weights.matcher_outer_weight * ex_class
-            if extra_debug_timer is not None:
-                extra_debug_timer("extra.ex_class")
-
-            en_class = total.new_tensor(0.0)
-            if en_enabled and hasattr(base_model, "EN"):
-                en_class = en_loss(base_model.EN, outputs, batch)
-                total = total + weights.matcher_outer_weight * en_class
-            if extra_debug_timer is not None:
-                extra_debug_timer("extra.en_class")
-
         _sync_debug(debug_this_batch)
         t_extra_loss = time.perf_counter()
         _phase_debug(debug_print, "extra_loss", t_extra_loss - t_mask_loss)
@@ -2066,8 +1366,7 @@ def run_epoch(
                 probe_losses = partial(
                     gradient_probe_losses, forward=model_forward_with_batch_context,
                     autocast=partial(_autocast_context, device, amp_dtype), device=device, weights=weights,
-                    dense_loss=dense_loss, mask_loss=mask_loss, triplet_loss=triplet_loss if triplet_enabled else None,
-                    ex_loss=ex_loss if ex_enabled else None, en_loss=en_loss if en_enabled else None,
+                    dense_loss=dense_loss, mask_loss=mask_loss,
                     mask_active=mask_active, mask_weight=effective_mask_outer_weight, interval_scale=mask_weight_scale,
                 )
                 frozen = (('decoder.',) if freeze_sam_proposal else ()) + (('encoder.',) if freeze_sam_encoder else ())
@@ -2087,9 +1386,10 @@ def run_epoch(
 
         batch_size = int(image.shape[0])
         count += batch_size
-        scalars = {key: losses[key] for key in ("seg", "confidence", "shape", "center", "small_shape", "style_router")}
+        heatmap_metrics = heatmap_metrics or "offset" in losses
+        scalars = {key: losses[key] for key in ("confidence", "shape", "small_shape", "style_router")}
         scalars.update({key: losses[key] for key in confidence_components})
-        scalars.update(total=total, triplet=triplet, ex_class=ex_class, en_class=en_class,
+        scalars.update(total=total,
                        offset=losses["offset"] if "offset" in losses else total.new_zeros(()),
                        mask=mask_losses["total"], mask_gt=mask_losses["gt_total"], mask_pred=mask_losses["pred_total"])
         for key in scalar_metric_keys:
@@ -2119,12 +1419,8 @@ def run_epoch(
                     local_metrics[f"loss/{key}"] = local_scalars[key]
                 if confidence_is_pure_ce:
                     local_metrics["loss/confidence_ce"] = local_scalars["confidence"]
-            if float(weights.segmentation_outer_weight) > 0.0:
-                local_metrics["loss/seg"] = local_scalars["seg"]
             if float(weights.shape_outer_weight) > 0.0:
                 local_metrics["loss/shape"] = local_scalars["shape"]
-            if float(weights.center_position) > 0.0:
-                local_metrics["loss/center"] = local_scalars["center"]
             if 'offset' in outputs and weights.offset_loss_weight>0:
                 local_metrics['loss/offset'] = local_scalars["offset"]
             if float(weights.small_shape_loss_weight) > 0.0:
@@ -2134,12 +1430,6 @@ def run_epoch(
                 style_alpha = outputs.get("style_alpha")
                 if style_alpha is not None:
                     local_metrics["style/alpha_mean"] = float(style_alpha.detach().float().mean())
-            if triplet_enabled and float(weights.triplet_outer_weight) > 0.0:
-                local_metrics["loss/triplet"] = local_scalars["triplet"]
-            if ex_enabled and float(weights.matcher_outer_weight) > 0.0:
-                local_metrics["loss/ex_class"] = local_scalars["ex_class"]
-            if en_enabled and float(weights.matcher_outer_weight) > 0.0:
-                local_metrics["loss/en_class"] = local_scalars["en_class"]
             active_mask_keys = active_mask_loss_keys(weights)
             local_metrics["loss/mask_outer_weight_effective"] = float(effective_mask_outer_weight)
             if float(effective_mask_outer_weight) > 0.0 and active_mask_keys:
@@ -2181,7 +1471,6 @@ def run_epoch(
             local_metrics["proposal/frozen"] = float(bool(freeze_sam_proposal))
             local_metrics["proposal/confidence_loss_weight"] = float(weights.confidence_outer_weight)
             local_metrics["proposal/shape_loss_weight"] = float(weights.shape_outer_weight)
-            local_metrics["proposal/center_loss_weight"] = float(weights.center_position)
             local_metrics["epoch"] = float(epoch_index)
             local_metrics["iteration"] = float(current_step)
             iteration_log_fn(local_metrics, current_step)
@@ -2214,8 +1503,11 @@ def run_epoch(
     sums = dict(zip((*scalar_metric_keys, *GROUP_STAT_KEYS, "mask_active", "mask_weight_scale"), values))
     if confidence_is_pure_ce:
         sums["confidence_ce"] = sums["confidence"]
-    return finish_group_metrics({key: val if key in GROUP_STAT_KEYS else val / max(count, 1)
-                                 for key, val in sums.items()}, weights)
+    metrics = finish_group_metrics({key: val if key in GROUP_STAT_KEYS else val / max(count, 1)
+                                  for key, val in sums.items()}, weights)
+    if heatmap_metrics:
+        metrics["center"] = metrics["offset"]
+    return metrics
 
 
 @torch.no_grad()
@@ -2225,15 +1517,6 @@ def validate_epoch(
     *,
     device: torch.device,
     weights: LossWeights,
-    triplet_loss_fn: HardTripletLoss,
-    triplet_enabled: bool,
-    ex_enabled: bool,
-    en_enabled: bool,
-    matcher_candidate_count: int,
-    matcher_max_anchors_per_band: int,
-    triplet_max_sources_per_group: int,
-    triplet_negative_scope: str,
-    ex_band_pairs: Optional[Sequence[Tuple[int, int]]],
     center_radius_px: float,
     compute_detection: bool,
     threshold: float,
@@ -2243,10 +1526,6 @@ def validate_epoch(
     debug_ordinal_expectation: bool,
     center_refinement: str,
     center_refinement_radius: int,
-    use_en_postprocess: bool,
-    en_threshold: float,
-    use_ex_link_postprocess: bool,
-    ex_link_threshold: float,
     band_names: Sequence[str],
     detection_linking: bool = False,
     collect_candidate_stats: bool = False,
@@ -2261,16 +1540,11 @@ def validate_epoch(
     base_model = unwrap_model(model)
     sums: Dict[str, float] = {
         "total": 0.0,
-        "seg": 0.0,
         "confidence": 0.0,
         "shape": 0.0,
-        "center": 0.0,
         "offset": 0.0,
         "small_shape": 0.0,
         "style_router": 0.0,
-        "triplet": 0.0,
-        "ex_class": 0.0,
-        "en_class": 0.0,
         "mask": 0.0,
         "mask_gt": 0.0,
         "mask_pred": 0.0,
@@ -2294,6 +1568,7 @@ def validate_epoch(
     scalar_metric_keys = tuple(key for key in sums if key not in GROUP_STAT_KEYS)
     metric_sums = torch.zeros(len(scalar_metric_keys) + len(GROUP_STAT_KEYS), device=device, dtype=torch.float64)
     count = 0
+    heatmap_metrics = False
     det_totals = _init_detection_totals(band_names, collect_candidate_stats=collect_candidate_stats) if compute_detection else None
     effective_mask_outer_weight = mask_outer_weight_for_epoch(epoch_index, weights)
     desc = "val+detect" if compute_detection else "val"
@@ -2322,44 +1597,6 @@ def validate_epoch(
             )
             total = total + float(effective_mask_outer_weight) * mask_losses["total"]
 
-            triplet = total.new_tensor(0.0)
-            if triplet_enabled:
-                triplet = embedding_triplet_loss(
-                    outputs,
-                    batch,
-                    loss_fn=triplet_loss_fn,
-                    max_sources_per_group=triplet_max_sources_per_group,
-                    negative_scope=triplet_negative_scope,
-                )
-                total = total + weights.triplet_outer_weight * triplet
-
-            ex_class = total.new_tensor(0.0)
-            if ex_enabled and hasattr(base_model, "EX") and image.shape[1] > 1:
-                ex_class = vectorized_matcher_classification_loss(
-                    base_model.EX,
-                    outputs,
-                    batch,
-                    mode="ex",
-                    candidate_count=matcher_candidate_count,
-                    offset_scale=center_radius_px,
-                    band_pairs=ex_band_pairs,
-                    max_anchors_per_band=matcher_max_anchors_per_band,
-                )
-                total = total + weights.matcher_outer_weight * ex_class
-
-            en_class = total.new_tensor(0.0)
-            if en_enabled and hasattr(base_model, "EN"):
-                en_class = vectorized_matcher_classification_loss(
-                    base_model.EN,
-                    outputs,
-                    batch,
-                    mode="en",
-                    candidate_count=matcher_candidate_count,
-                    offset_scale=center_radius_px,
-                    max_anchors_per_band=matcher_max_anchors_per_band,
-                )
-                total = total + weights.matcher_outer_weight * en_class
-
         if det_totals is not None:
             detection_outputs = {
                 key: value.float() if torch.is_floating_point(value) else value
@@ -2378,12 +1615,6 @@ def validate_epoch(
                 center_refinement=center_refinement,
                 center_refinement_radius=center_refinement_radius,
                 match_radius=center_radius_px,
-                use_en_postprocess=use_en_postprocess,
-                en_candidate_count=matcher_candidate_count,
-                en_threshold=en_threshold,
-                use_ex_link_postprocess=use_ex_link_postprocess,
-                ex_link_threshold=ex_link_threshold,
-                ex_band_pairs=ex_band_pairs,
                 band_names=band_names,
                 collect_candidate_stats=collect_candidate_stats,
                 detection_linking=detection_linking,
@@ -2392,13 +1623,11 @@ def validate_epoch(
 
         batch_size = int(image.shape[0])
         count += batch_size
-        scalars = {key: losses[key] for key in ("seg", "confidence", "shape", "center", "small_shape", "style_router")}
+        heatmap_metrics = heatmap_metrics or "offset" in losses
+        scalars = {key: losses[key] for key in ("confidence", "shape", "small_shape", "style_router")}
         scalars.update({key: losses[key] for key in confidence_components})
         scalars.update(
             total=total,
-            triplet=triplet,
-            ex_class=ex_class,
-            en_class=en_class,
             offset=losses["offset"] if "offset" in losses else total.new_zeros(()),
             mask=mask_losses["total"],
             mask_gt=mask_losses["gt_total"],
@@ -2430,11 +1659,12 @@ def validate_epoch(
         sums["confidence_ce"] = sums["confidence"]
     dense = finish_group_metrics({key: val if key in GROUP_STAT_KEYS else val / max(count, 1)
                                   for key, val in sums.items()}, weights)
+    if heatmap_metrics:
+        dense["center"] = dense["offset"]
     det = (
         _finalize_detection_totals(
             det_totals,
             band_names=band_names,
-            use_ex_link_postprocess=use_ex_link_postprocess,
         )
         if det_totals is not None
         else {}
@@ -2456,12 +1686,6 @@ def evaluate_detection(
     match_radius: float,
     center_refinement: str = "integer",
     center_refinement_radius: int = 1,
-    use_en_postprocess: bool = False,
-    en_candidate_count: int = 5,
-    en_threshold: float = 0.6,
-    use_ex_link_postprocess: bool = False,
-    ex_link_threshold: float = 0.5,
-    ex_band_pairs: Optional[Sequence[Tuple[int, int]]] = None,
     band_names: Sequence[str] = (),
     detection_linking: bool = False,
     collect_candidate_stats: bool = False,
@@ -2486,12 +1710,6 @@ def evaluate_detection(
             center_refinement=center_refinement,
             center_refinement_radius=center_refinement_radius,
             match_radius=match_radius,
-            use_en_postprocess=use_en_postprocess,
-            en_candidate_count=en_candidate_count,
-            en_threshold=en_threshold,
-            use_ex_link_postprocess=use_ex_link_postprocess,
-            ex_link_threshold=ex_link_threshold,
-            ex_band_pairs=ex_band_pairs,
             band_names=band_names,
             collect_candidate_stats=collect_candidate_stats,
             detection_linking=detection_linking,
@@ -2499,5 +1717,4 @@ def evaluate_detection(
     return _finalize_detection_totals(
         totals,
         band_names=band_names,
-        use_ex_link_postprocess=use_ex_link_postprocess,
     )

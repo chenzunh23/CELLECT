@@ -14,12 +14,12 @@ from preprocessing.utils.parent_scaling import fit_parent_rgb, apply_parent_rgb
 from preprocessing.tests.test_segmentation_zarr import task, labels
 from preprocessing.build_image_level_zarr import write_classified_patch
 from preprocessing.make_zarr_patch_splits import scan_stores, build_candidates, validation_exclusions
-from data_filtering.sam_input_scaling import scale_training_image
+from preprocessing.utils.sam_input_scaling import scale_training_image
 
 
 class JWSTTilingTests(unittest.TestCase):
     def test_nonlinear_input_is_unclipped_zscore_with_control_parameters(self):
-        from data_filtering import sam_input_scaling as scaling
+        from preprocessing.utils import sam_input_scaling as scaling
         image=np.random.default_rng(51).normal(27.,.03,(64,64)).astype('f4')
         image[12:15,20:23]+=10
         image[0,0]=np.nan
@@ -57,7 +57,7 @@ class JWSTTilingTests(unittest.TestCase):
         import io
         from types import SimpleNamespace
         from astro_train_zarr_data import log_zarr_scaling
-        from data_filtering.sam_input_scaling import scaling_contract
+        from preprocessing.utils.sam_input_scaling import scaling_contract
         legacy=dict(image_scaling_mode='zscore-log-lupton-rgb',image_lupton_q=20.,
                     image_lupton_stretch=.5,bands=['F115W'])
         new={**legacy,'image_scaling_contract':scaling_contract()}

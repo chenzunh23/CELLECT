@@ -337,18 +337,12 @@ def create_gradient_debugger(args, train_ds, train_records, collate_cutouts, out
 
 
 def gradient_probe_losses(model, batch, *, forward, autocast, device, weights, dense_loss, mask_loss,
-                          triplet_loss, ex_loss, en_loss, mask_active, mask_weight, interval_scale):
+                          mask_active, mask_weight, interval_scale):
     """Measure the same active, weighted loss terms as the live optimizer update."""
     image = batch["image"].to(device=device, dtype=torch.float32)
     with autocast():
         outputs = forward(model, image, batch)
         proposal = dense_loss(outputs, batch)["total"]
-        if triplet_loss is not None:
-            proposal = proposal + weights.triplet_outer_weight * triplet_loss(outputs, batch)
-        if ex_loss is not None and hasattr(model, "EX") and image.shape[1] > 1:
-            proposal = proposal + weights.matcher_outer_weight * ex_loss(model.EX, outputs, batch)
-        if en_loss is not None and hasattr(model, "EN"):
-            proposal = proposal + weights.matcher_outer_weight * en_loss(model.EN, outputs, batch)
         mask = proposal.new_zeros(())
         stats = {"mask_outer_weight": float(mask_weight), "mask_interval_scale": float(interval_scale),
                  "mask_active": float(mask_active)}

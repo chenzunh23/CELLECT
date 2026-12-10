@@ -214,7 +214,7 @@ def code_digest():
             digest.update(p.read_bytes())
     for p in sorted((root.parent/'utils').glob('*snr*.py')):
         digest.update(p.read_bytes())
-    digest.update((root.parent/'data_filtering/sam_input_scaling.py').read_bytes())
+    digest.update((root.parent/'preprocessing/utils/sam_input_scaling.py').read_bytes())
     return digest.hexdigest()
 
 

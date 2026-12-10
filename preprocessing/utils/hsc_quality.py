@@ -4,7 +4,7 @@ Keep SAT/BAD label protection separate from the NaN/NO_DATA coverage gate.
 JWST does not use this score. Existing all-finite/all-BAD compatibility applies.
 """
 import numpy as np
-from data_filtering.calexp_quality import read_mask_plane_for_score, bad_score_map
+from preprocessing.utils.calexp_quality import read_mask_plane_for_score, bad_score_map
 from .large_sources import crop_padded
 
 WEIGHTS={'NO_DATA':1.,'UNMASKEDNAN':1.,'INTRP':.3,'BAD':.5,'EDGE':.1}

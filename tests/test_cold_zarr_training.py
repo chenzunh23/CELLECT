@@ -14,7 +14,7 @@ import torch
 
 from astro_train_zarr_data import (PatchZarrReader, ZarrChunkBatchIterableDataset,
     ZarrChunkLocalBatchSampler, ZarrCutoutDataset, discover_zarr_image_records)
-from direct_zarr_preprocessing.zarr_writer import ZarrGroupWriter, encode_fixed_utf8
+from preprocessing.utils.zarr_writer import ZarrGroupWriter, encode_fixed_utf8
 from utils.cold_zarr import read_zarr_file
 
 

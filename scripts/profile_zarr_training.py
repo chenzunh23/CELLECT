@@ -13,6 +13,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import astro_train_eval as train
+from utils import trainer as pipeline
 
 
 class ProfileComplete(Exception):
@@ -103,10 +104,11 @@ def main():
     args = real_parser.parse_args(overrides)
     for key, value in {
         "mode": "train", "device": p.device, "out_dir": str(p.output), "wandb_mode": "disabled",
+        "checkpoint_dir": str(p.output / "checkpoints"),
         "epochs": max(1, int(args.epochs)), "resume": None,
         "checkpoint": str(p.checkpoint) if p.checkpoint else None,
         "prediction_trace_script": None, "gradient_debug": False, "gradient_debug_probes": None,
-        "adam_state_log": False, "save_optimizer_state": False, "enable_pu_self_training": False,
+        "adam_state_log": False, "save_optimizer_state": False,
     }.items():
         setattr(args, key, value)
     if p.mask_off:
@@ -126,7 +128,7 @@ def main():
             time.sleep(0.1)
         else:
             raise RuntimeError("rank 0 did not create profile output")
-    run_epoch = train.run_epoch
+    run_epoch = pipeline.run_epoch
 
     def run_bounded(model, loader, **kwargs):
         device = kwargs["device"]
@@ -177,13 +179,16 @@ def main():
               f"mask prompts/batch (sample-weighted incl. warmup)={metrics['mask_prompts']:.2f}", flush=True)
         raise ProfileComplete
 
-    real_parser.parse_args = lambda: args
-    train.build_arg_parser = lambda: real_parser
-    train.run_epoch = run_bounded
+    parse_training_args = train._parse_training_args
+    train._parse_training_args = lambda: args
+    pipeline.run_epoch = run_bounded
     try:
         train.main()
     except ProfileComplete:
         return
+    finally:
+        train._parse_training_args = parse_training_args
+        pipeline.run_epoch = run_epoch
     raise RuntimeError("training did not reach the profiling window")
 
 

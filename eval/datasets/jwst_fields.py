@@ -144,7 +144,7 @@ class JwstFieldAccess(JwstNircamAccess):
                  Path(__file__).parents[2]/'preprocessing/utils/parent_scaling.py',
                  Path(__file__).parents[2]/'preprocessing/utils/image.py',
                  Path(__file__).parents[2]/'preprocessing/utils/nan_boundaries.py',
-                 Path(__file__).parents[2]/'data_filtering/sam_input_scaling.py']
+                 Path(__file__).parents[2]/'preprocessing/utils/sam_input_scaling.py']
         source = getattr(self, '_sources', {}).get((patch, band.lower()))
         if source is not None and source.quality_mask_npz is not None:
             paths.append(source.quality_mask_npz)
@@ -159,7 +159,7 @@ class JwstFieldAccess(JwstNircamAccess):
         cache_file = self._scaling_cache_file(band, patch, px, py)
         try:
             cached = json.loads(cache_file.read_text())
-            from data_filtering.sam_input_scaling import SCALING_VERSION
+            from preprocessing.utils.sam_input_scaling import SCALING_VERSION
             if cached.get('scaling_version') == SCALING_VERSION and all(
                     k in cached for k in ('z', 'log', 'log_stats', 'lupton_stats', 'q', 'stretch', 'clip')):
                 return cached

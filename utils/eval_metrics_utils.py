@@ -738,9 +738,6 @@ def _init_detection_totals(
         "ordinary_ignore_fn": 0,
         "ordinary_ignore_total": 0,
         "strict_ignored_pred": 0,
-        "linked_tp": 0,
-        "linked_fp": 0,
-        "linked_fn": 0,
         "samples": 0,
         "linking_enabled": False,
         "collect_candidate_stats": bool(collect_candidate_stats),
@@ -799,9 +796,6 @@ def _merge_detection_totals(items: Sequence[Dict[str, object]], band_names: Sequ
             "ordinary_ignore_fn",
             "ordinary_ignore_total",
             "strict_ignored_pred",
-            "linked_tp",
-            "linked_fp",
-            "linked_fn",
         ):
             merged[key] = int(merged.get(key, 0)) + int(item.get(key, 0))
         merged_candidate = merged.get("candidate_stats")
@@ -857,7 +851,6 @@ def _finalize_detection_totals(
     totals: Dict[str, object],
     *,
     band_names: Sequence[str],
-    use_ex_link_postprocess: bool,
 ) -> Dict[str, object]:
     collect_candidate_stats = bool(totals.get("collect_candidate_stats", False))
     tp = int(totals["tp"])
@@ -981,22 +974,6 @@ def _finalize_detection_totals(
     link_metrics_total = totals.get("link_metrics_total")
     if totals.get("linking_enabled", False) and isinstance(link_metrics_total, dict):
         result["link_metrics"] = _finalize_link_metrics(link_metrics_total)
-    if totals.get("linking_enabled", False) and use_ex_link_postprocess:
-        linked_tp = int(totals["linked_tp"])
-        linked_fp = int(totals["linked_fp"])
-        linked_fn = int(totals["linked_fn"])
-        linked_precision = linked_tp / max(linked_tp + linked_fp, 1)
-        linked_recall = linked_tp / max(linked_tp + linked_fn, 1)
-        result["linked"] = {
-            "tp": float(linked_tp),
-            "fp": float(linked_fp),
-            "fn": float(linked_fn),
-            "precision": linked_precision,
-            "purity": linked_precision,
-            "recall": linked_recall,
-            "completeness": linked_recall,
-            "f1": 2.0 * linked_precision * linked_recall / max(linked_precision + linked_recall, 1e-12),
-        }
     result["samples"] = int(totals.get("samples", 0))
     result["linking_enabled"] = bool(totals.get("linking_enabled", False))
     result["overall"] = {key: result[key] for key in ("samples", "tp", "fp", "fn", "precision", "recall", "f1")}

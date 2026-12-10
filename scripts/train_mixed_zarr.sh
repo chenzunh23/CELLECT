@@ -77,6 +77,14 @@ esac
 # Dataset paths/selectors, PSF-EE labels, new mask supervision/geometry, independent
 # band evaluation and dynamic-mask DDP handling are intentional current changes.
 # "--zarr-drop-last" is disabled to allow for training with special views of large sources.
+case "${SAM_LR_SCHEDULE:-warmup_step}" in
+  warmup_step) schedule=(--sam-lr-drop-fractions 0.7 0.9 --sam-lr-drop-gamma 0.1
+    --sam-lr-phase2-epoch 50 --sam-encoder-lr-after 0 --sam-head-lr-after 0) ;;
+  hold_cosine) schedule=(--sam-lr-schedule hold_cosine --sam-lr-phase2-epoch -1
+    --sam-lr-hold-epochs "${SAM_LR_HOLD_EPOCHS:-10}" --sam-lr-floor-epoch "${SAM_LR_FLOOR_EPOCH:-50}"
+    --sam-lr-floor-ratio "${SAM_LR_FLOOR_RATIO:-0.3333333333333333}") ;;
+  *) echo "Unknown SAM_LR_SCHEDULE" >&2; exit 2 ;;
+esac
 common=(--mode "$MODE" --data-format zarr --root "$ROOT" --bands all --checkpoint "${CHECKPOINT:-}"
   --dataset-sources all --fits-hdu 1
   --zarr-random-image-batches --zarr-chunk-local-batches --zarr-worker-owned-chunks
@@ -93,8 +101,7 @@ common=(--mode "$MODE" --data-format zarr --root "$ROOT" --bands all --checkpoin
   --sam-compile-backend inductor --sam-compile-mode default
   --lr "${LR:-0.0000707}" --sam-encoder-lr "${ENCODER_LR:-0.00001414}"
   --weight-decay 0.1 --sam-warmup-ratio "$warmup_ratio"
-  --sam-lr-drop-fractions 0.7 0.9 --sam-lr-drop-gamma 0.1
-  --sam-lr-phase2-epoch 50 --sam-encoder-lr-after 0 --sam-head-lr-after 0
+  "${schedule[@]}"
   --freeze-proposal-after-epochs -1
   --confidence-loss-mode ce_hard --confidence-loss-weight "${CONFIDENCE_LOSS_WEIGHT:-1}" --confidence-pos-weight 32
   --confidence-ce-weights 1 4 8 16 32
@@ -103,9 +110,7 @@ common=(--mode "$MODE" --data-format zarr --root "$ROOT" --bands all --checkpoin
   --no-use-ordinal-expectation --no-debug-ordinal-expectation
   --nms-radius "${NMS_RADIUS:-1}" --center-refinement "${CENTER_REFINEMENT:-integer}" --center-refinement-radius "${CENTER_REFINEMENT_RADIUS:-1}"
   --match-radius 3 --center-tolerance-arcsec 0.5 --pixel-scale-arcsec 0.168
-  --no-detection-linking --no-train-detect-ex-link --disable-ex-loss --ignore-mask-during-detection
-  --center-loss-weight 0 --seg-loss-weight 0 --seg-loss-stride 1
-  --segmentation-class-weights 1 32
+  --no-detection-linking --ignore-mask-during-detection
   --shape-loss-weight 0.5 --shape-loss-mode source_center --shape-center-size 3
   --shape-geometry-loss log_spd --shape-angle-weight 4
   --small-shape-loss-weight 0 --small-shape-area-min 20 --small-shape-area-tau 5

@@ -76,14 +76,14 @@ def make_totals(names, linking=False):
         _update_detection_totals(totals,torch.nn.Identity(),outputs,batch,threshold=.5,
             nms_radius=1,confidence_score='max',use_ordinal_expectation=False,
             debug_ordinal_expectation=False,center_refinement='integer',center_refinement_radius=1,
-            match_radius=3.,use_en_postprocess=False,en_candidate_count=5,en_threshold=.6,
-            use_ex_link_postprocess=True,ex_link_threshold=.5,ex_band_pairs=None,band_names=BANDS,
+            match_radius=3.,
+            band_names=BANDS,
             detection_linking=linking)
     return totals
 
 def test_mixed_band_metrics_and_no_implicit_linking():
     totals=make_totals(BANDS[:4])
-    result=_finalize_detection_totals(totals,band_names=BANDS,use_ex_link_postprocess=True)
+    result=_finalize_detection_totals(totals,band_names=BANDS)
     assert result['overall']['tp']==4 and result['overall']['fp']==0
     assert result['overall']['samples']==4
     for b in BANDS[:4]:
@@ -93,7 +93,7 @@ def test_mixed_band_metrics_and_no_implicit_linking():
 
 def test_distributed_merge_and_single_band_link_guard():
     totals=_merge_detection_totals([make_totals(BANDS[:2],True),make_totals(BANDS[2:4])],BANDS)
-    result=_finalize_detection_totals(totals,band_names=BANDS,use_ex_link_postprocess=False)
+    result=_finalize_detection_totals(totals,band_names=BANDS)
     assert result['overall']['tp']==4 and result['samples']==4
     assert not result['linking_enabled']
     assert all(result['per_band'][b]['samples']==1 for b in BANDS[:4])

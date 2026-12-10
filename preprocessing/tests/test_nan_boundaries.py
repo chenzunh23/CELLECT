@@ -52,7 +52,7 @@ class NaNBoundaryTests(unittest.TestCase):
         self.assertTrue(np.isfinite(filled[10:14,2:5]).all())
 
     def test_padding_does_not_change_any_rgb_statistics(self):
-        from data_filtering.sam_input_scaling import scale_training_image, build_bright_mask
+        from preprocessing.utils.sam_input_scaling import scale_training_image, build_bright_mask
         a=np.random.default_rng(5).normal(0,.03,(64,64)).astype('f4')
         a[20:24,20:24]+=5
         padded=np.pad(a,((0,64),(0,192)),constant_values=np.nan)

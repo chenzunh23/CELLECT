@@ -9,7 +9,7 @@ import json
 import shutil
 import tempfile
 import numpy as np
-from direct_zarr_preprocessing.zarr_writer import ZarrGroupWriter, write_json
+from preprocessing.utils.zarr_writer import ZarrGroupWriter, write_json
 
 
 def _meta(root, name):

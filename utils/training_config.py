@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
 from typing import Sequence
 import numpy as np
@@ -70,7 +69,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--band-reference-root",
         default=None,
         help="Optional root containing per-band meas catalogs, e.g. catalog/HSC-I/meas-HSC-I-*.fits. "
-        "When set, each band uses its own catalog ids/centers for EX/EN training.",
+        "When set, each band uses its own catalog ids and centers.",
     )
     parser.add_argument(
         "--targets-dir",
@@ -191,6 +190,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.01,
         help="Linear warmup fraction of optimizer updates (random init: 0.03, otherwise: 0.01).",
     )
+    parser.add_argument("--sam-lr-schedule", choices=("warmup_step", "hold_cosine"), default="warmup_step")
+    parser.add_argument("--sam-lr-hold-epochs", type=int, default=10)
+    parser.add_argument("--sam-lr-floor-epoch", type=int, default=50)
+    parser.add_argument("--sam-lr-floor-ratio", type=float, default=1 / 3)
     parser.add_argument(
         "--sam-lr-drop-fractions",
         type=float,
@@ -278,16 +281,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--seg-classes",
         type=int,
         default=2,
-        help="Number of segmentation logits in the model. New PU training uses 2; set 3 only for old checkpoints.",
+        help="Number of segmentation logits retained by the model architecture for checkpoint compatibility.",
     )
     parser.add_argument(
         "--model-variant",
         choices=("auto", "fused", "per_band", "fused_encoder", "sam_per_band"),
         default="auto",
         help="fused treats bands as channels and outputs one map. per_band runs one shared single-band backbone per band. "
-        "fused_encoder runs one multi-band encoder and lightweight per-band heads for EX/EN. "
+        "fused_encoder runs one multi-band encoder and lightweight per-band heads. "
         "sam_per_band uses the SAM image encoder plus CELLECT-style dense decoder. "
-        "auto uses fused_encoder for multi-band data or when EN is enabled.",
+        "auto uses fused_encoder for multi-band data.",
     )
     parser.add_argument("--sam-model-type", choices=("vit_b", "vit_l", "vit_h"), default="vit_b")
     parser.add_argument('--proposal-mode',choices=('ordinal','heatmap'),default=None,
@@ -375,7 +378,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Run all requested bands through one shared 1-channel detector as independent samples, while keeping "
-            "per-band outputs and metrics. This forces --model-variant per_band and disables EX/linking."
+            "per-band outputs and metrics. This forces --model-variant per_band."
         ),
     )
     parser.add_argument("--max-records", type=int, default=None)
@@ -568,29 +571,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Center matching radius in pixels. Defaults to center_tolerance_arcsec / pixel_scale_arcsec.",
     )
-    # Shut down the time consuming center loss by default since confidence map supervision is usually sufficient for good center detection, and the center loss can be a significant bottleneck when training with many small sources.
-    parser.add_argument("--center-loss-weight", type=float, default=0.0)
-    parser.add_argument(
-        "--segmentation-class-weights",
-        type=float,
-        nargs="+",
-        default=(1.0, 32.0),
-        help="Binary PU segmentation class weights: background foreground. "
-        "If three values are supplied for an old command, the third core-class weight is ignored.",
-    )
-    parser.add_argument(
-        "--seg-loss-weight",
-        type=float,
-        default=None,
-        help="Outer weight for segmentation loss. Defaults to 1.0 normally and 0.0 with --detection-only.",
-    )
-    parser.add_argument(
-        "--seg-loss-stride",
-        type=int,
-        default=1,
-        help="Compute segmentation loss on an avg/max-pooled grid with this stride. "
-        "Use 2 or 4 when segmentation is only a light regularizer for detector training.",
-    )
     parser.add_argument(
         "--confidence-loss-weight",
         type=float,
@@ -768,64 +748,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Use SAM's single-mask output for mask loss instead of best-of-three multimask supervision.",
     )
-    parser.add_argument("--triplet-outer-weight", type=float, default=10.0)
-    parser.add_argument("--enable-triplet", action="store_true")
-    parser.add_argument(
-        "--triplet-max-sources-per-group",
-        type=int,
-        default=256,
-        help="Maximum unique source IDs per image/group used by hard triplet mining. "
-        "Set <=0 to use all sources. Dense losses and EX/EN losses are unchanged."
-        "IMPORTANT: Sampled based on tile/group even when --triplet-negative-scope is batch.",
-    )
-    parser.add_argument(
-        "--triplet-negative-scope",
-        choices=("tile", "batch"),
-        default="batch",
-        help="Hard-triplet negative mining scope. batch uses all selected sources in the local batch as negatives; "
-        "tile keeps the previous behavior and only mines negatives inside each cutout.",
-    )
-    parser.add_argument(
-        "--disable-ex-loss",
-        action="store_true",
-        help="Disable EX cross-band classification loss. By default EX is trained for per_band multi-band runs.",
-    )
     parser.add_argument(
         "--detection-only",
         action="store_true",
-        help="Train dense detection only: disable segmentation loss, shape loss, EX loss/linking, while leaving confidence and optional EN active.",
+        help="Train confidence detection without shape supervision.",
     )
-    parser.add_argument(
-        "--ex-core-band",
-        default="HSC-I",
-        help="Core band used only when --ex-band-pairs core is set. Short names like I are accepted.",
-    )
-    parser.add_argument(
-        "--ex-band-pairs",
-        nargs="*",
-        default=None,
-        help="Directed EX training pairs such as HSC-I:HSC-G HSC-I:HSC-R. "
-        "Default uses adjacent bidirectional wavelength pairs in --bands order; use 'all' for all directed pairs "
-        "or 'core' for the legacy --ex-core-band -> all-other-bands pattern.",
-    )
-    parser.add_argument(
-        "--enable-en-loss",
-        action="store_true",
-        help="Train EN same-band duplicate/none-of-above classification loss. Useful for single-band duplicate suppression too.",
-    )
-    parser.add_argument(
-        "--use-en-postprocess",
-        action="store_true",
-        help="Apply CELLECT-style EN same-band deduplication after detect_centers during evaluation/inference.",
-    )
-    parser.add_argument("--en-postprocess-threshold", type=float, default=0.6)
-    parser.add_argument(
-        "--use-ex-link-postprocess",
-        action="store_true",
-        help="Apply CELLECT-style EX cross-band linking after per-band center detection. "
-        "When enabled, detection metrics are object-level instead of band-level.",
-    )
-    parser.add_argument("--ex-link-threshold", type=float, default=0.5)
     parser.add_argument(
         "--detect-every",
         type=int,
@@ -834,40 +761,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "Set <=0 to disable train-time detection.",
     )
     parser.add_argument(
-        "--train-detect-ex-link",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Include EX linking and link_metrics in train-time periodic detection when the model supports EX.",
-    )
-    parser.add_argument(
         "--ignore-mask-during-detection",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Keep legacy compatibility flag. Strict masks are treated as low-weight center-only sources, not excluded detections.",
     )
-    parser.add_argument(
-        "--enable-pu-self-training",
-        action="store_true",
-        help="Every --pu-self-train-every epochs, run best.pt on the train set and add high-confidence unmatched detections as specially marked pseudo labels.",
-    )
-    parser.add_argument("--pu-self-train-every", type=int, default=5)
-    parser.add_argument("--pu-pseudo-score-percentile-start", type=float, default=99.0)
-    parser.add_argument("--pu-pseudo-score-percentile-end", type=float, default=60.0)
-    parser.add_argument("--pu-pseudo-clean-iou-threshold", type=float, default=0.33)
-    parser.add_argument("--pu-pseudo-axis-ratio-min", type=float, default=0.1)
-    parser.add_argument("--pu-pseudo-conf-weight", type=float, default=0.35)
-    parser.add_argument("--pu-pseudo-seg-weight", type=float, default=0.25)
-    parser.add_argument("--pu-pseudo-shape-weight", type=float, default=0.15)
-    parser.add_argument("--pu-pseudo-max-per-record-band", type=int, default=512)
-    parser.add_argument("--matcher-candidate-count", type=int, default=5)
-    parser.add_argument(
-        "--matcher-max-anchors-per-band",
-        type=int,
-        default=128,
-        help="Maximum source anchors per batch item and band for EX/EN classification loss. "
-        "Set <=0 to use all anchors.",
-    )
-    parser.add_argument("--matcher-outer-weight", type=float, default=10.0)
     parser.add_argument(
         "--image-cache-dir",
         default=None,
@@ -900,7 +798,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--ddp-timeout-minutes",
         type=float,
         default=60.0,
-        help="Process-group timeout for long rank0-only work such as full validation detection or PU pseudo-label generation.",
+        help="Process-group timeout for long rank0-only work such as full validation detection.",
     )
     parser.add_argument(
         "--ddp-static-graph",
@@ -1005,20 +903,10 @@ def validate_training_args(args: argparse.Namespace) -> None:
             raise ValueError('--gradient-debug is a training diagnostic')
         if args.gradient_debug_interval<1 or args.gradient_debug_samples_per_dataset<0 or args.gradient_debug_batch_size<1:
             raise ValueError('Gradient debug requires interval>=1, samples>=0, batch-size>=1')
-    if args.seg_loss_weight is None:
-        args.seg_loss_weight = 0.0 if args.detection_only else 1.0
     if args.single_band_detector:
-        if args.use_ex_link_postprocess or args.train_detect_ex_link or not args.disable_ex_loss:
-            print("single-band detector mode: forcing model_variant=per_band and disabling EX loss/linking")
         args.model_variant = "per_band"
-        args.disable_ex_loss = True
-        args.use_ex_link_postprocess = False
-        args.train_detect_ex_link = False
     if args.detection_only:
         args.shape_loss_weight = 0.0
-        args.disable_ex_loss = True
-        args.use_ex_link_postprocess = False
-        args.train_detect_ex_link = False
     if args.zarr_random_image_batches:
         if args.data_format != "zarr":
             raise ValueError("--zarr-random-image-batches requires --data-format zarr")
@@ -1027,19 +915,9 @@ def validate_training_args(args: argparse.Namespace) -> None:
             args.model_variant = "sam_per_band"
         elif args.model_variant != "sam_per_band":
             raise ValueError("--zarr-random-image-batches is currently implemented only for --model-variant sam_per_band")
-        args.disable_ex_loss = True
-        args.use_ex_link_postprocess = False
-        args.train_detect_ex_link = False
-        args.enable_triplet = False
-    if args.model_variant == "sam_per_band":
-        args.seg_loss_weight = 0.0
-        args.disable_ex_loss = True
-        args.enable_en_loss = False
-        args.use_en_postprocess = False
-        args.use_ex_link_postprocess = False
-        args.train_detect_ex_link = False
-        args.enable_triplet = False
-        args.enable_pu_self_training = False
+    if int(args.sam_lr_phase2_epoch) < 0 and any(value is not None for value in (
+            args.sam_encoder_lr_after, args.sam_head_lr_after, args.sam_decoder_lr_after)):
+        raise ValueError("--sam-*-lr-after requires --sam-lr-phase2-epoch >= 0; otherwise the LR override never activates.")
     if args.adam_state_log and args.model_variant != 'sam_per_band':
         raise ValueError('--adam-state-log currently requires --model-variant sam_per_band')
     if args.sam_init is not None and args.model_variant != "sam_per_band":
@@ -1053,8 +931,6 @@ def validate_training_args(args: argparse.Namespace) -> None:
         raise ValueError("--sam-init pretrained requires --sam-checkpoint")
     if not 0 <= args.sam_warmup_ratio <= 1:
         raise ValueError("--sam-warmup-ratio must be between 0 and 1")
-    if len(args.segmentation_class_weights) < 2:
-        raise ValueError("--segmentation-class-weights requires at least background and foreground weights")
     if int(args.seg_classes) < 2:
         raise ValueError("--seg-classes must be >= 2")
     if int(args.shape_center_size) <= 0 or int(args.shape_center_size) % 2 != 1:
@@ -1086,6 +962,5 @@ def configure_proposals(args: argparse.Namespace, inferred_proposal) -> None:
             raise ValueError('Invalid heatmap sigma clipping bounds')
         args.confidence_score='heatmap'
         args.use_ordinal_expectation=False
-        args.center_loss_weight=0.
         args.small_shape_loss_weight=0.
         args.confidence_loss_mode='heatmap_'+args.heatmap_loss

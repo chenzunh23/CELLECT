@@ -13,7 +13,7 @@ from astropy.table import Table
 from astropy.wcs import WCS
 
 from astro_train_zarr_data import PatchZarrReader
-from direct_zarr_preprocessing.zarr_writer import ZarrArrayWriter
+from preprocessing.utils.zarr_writer import ZarrArrayWriter
 from preprocessing.tests.test_backfill_mask_moment_eligibility import fixture
 from preprocessing.backfill_mask_moment_eligibility import ARRAY, POLICY
 from preprocessing.backfill_jwst_mask_moment_eligibility import (
