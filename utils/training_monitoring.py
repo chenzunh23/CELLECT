@@ -42,6 +42,7 @@ def _init_wandb_or_disable(
     wandb.define_metric("lr/epoch/*", step_metric="epoch")
     wandb.define_metric("val/epoch/*", step_metric="epoch")
     wandb.define_metric("detection/val/*", step_metric="epoch")
+    wandb.define_metric("injected_detection/val/*", step_metric="epoch")
     wandb.define_metric("train/epoch/*", step_metric="epoch")
     wandb.define_metric("adam/*", step_metric="iteration")
     return run

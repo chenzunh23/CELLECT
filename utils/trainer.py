@@ -64,6 +64,7 @@ from utils.training_reports import (
 from utils.train_eval_utils import (
     WarmupStepIterationLR,
     HoldCosineEpochLR,
+    HoldCosineIterationLR,
     checkpoint_payload as _checkpoint_payload,
     filter_records_by_patches as _filter_records_by_patches,
     parse_patch_specs as _parse_patch_specs,
@@ -592,20 +593,42 @@ def build_dataloaders(args, *, root, out_dir, distributed, rank, world_size, is_
                   f"{len(train_records) - original_count} injection variants.", flush=True)
     val_manifest = getattr(args, "val_injection_variants", None)
     val_selection = getattr(args, "val_injected_records", None)
-    if val_manifest or val_selection:
-        if not (val_manifest and val_selection and args.data_format == "zarr" and args.zarr_random_image_batches):
-            raise ValueError("Fixed validation injections require single-band Zarr, --val-injection-variants and --val-injected-records")
-        from utils.train_injection_variants import select_validation_variants
-
+    val_version = getattr(args, "val_injection_version", None)
+    selected_only = getattr(args, "val_selected_only", False)
+    if val_manifest or val_selection or val_version or selected_only:
+        if not (val_selection and args.data_format == "zarr" and args.zarr_random_image_batches):
+            raise ValueError("Validation version selection requires single-band Zarr and --val-injected-records")
+        if selected_only and args.mode != "eval":
+            raise ValueError("--val-selected-only requires --mode eval")
+        from utils.train_injection_variants import select_validation_variants, validation_requests
         original_val = val_records
-        val_records = select_validation_variants(original_val, val_manifest, val_selection,
-                                                  require_all=args.mode == "train")
+        val_records = select_validation_variants(original_val, val_manifest or [], val_selection,
+                                                  default_version=val_version, selected_only=selected_only,
+                                                  require_all=(args.mode == "train" or selected_only))
         if is_main:
-            selected = [rec.name for orig, rec in zip(original_val, val_records) if orig.image_paths != rec.image_paths]
+            from astro_train_zarr_data import _parse_zarr_uri
+            from utils.cold_zarr import read_zarr_store_attrs
+            original_paths = {rec.name: rec.image_paths for rec in original_val}
+            requested = validation_requests(val_selection, val_version)
+            selected = []
+            versions = {}
+            report = []
+            for rec in val_records:
+                if rec.name not in requested:
+                    continue
+                version = "base"
+                if original_paths[rec.name] != rec.image_paths:
+                    selected.append(rec.name)
+                    store, _ = _parse_zarr_uri(rec.image_paths[0])
+                    if store not in versions:
+                        versions[store] = read_zarr_store_attrs(store)["cellect_overlay"]["variant_id"]
+                    version = versions[store]
+                report.append(f"{rec.name}\t{version}\n")
             print(f"Validation uses {len(selected)} fixed injected and "
                   f"{len(val_records) - len(selected)} original records.", flush=True)
             out_dir.mkdir(parents=True, exist_ok=True)
             (out_dir / "validation_injected_records.txt").write_text("".join(n + "\n" for n in selected))
+            (out_dir / "validation_versions.tsv").write_text("record\tversion\n" + "".join(report))
     if args.proposal_mode == "heatmap" and args.heatmap_sigma_mode == "psf-ee":
         from preprocessing.utils.heatmap_sigma import resolve_sigma
         from astro_train_zarr_data import _parse_zarr_uri
@@ -1036,11 +1059,23 @@ def build_optimizer_and_scheduler(model, args, *, steps_per_epoch, device, is_ma
                 use_fused_adamw = False
         else:
             optimizer = torch.optim.AdamW(sam_param_groups)
-        if getattr(args, "sam_lr_schedule", "warmup_step") == "hold_cosine":
+        schedule = getattr(args, "sam_lr_schedule", "warmup_step")
+        if schedule in ("hold_cosine", "hold_cosine_iter"):
             if args.sam_lr_phase2_epoch >= 0 or args.sam_warmup_ratio:
                 raise ValueError("hold_cosine requires zero warmup and disabled phase-2 overrides")
-            sam_iteration_scheduler = HoldCosineEpochLR(
-                optimizer, args.sam_lr_hold_epochs, args.sam_lr_floor_epoch, args.sam_lr_floor_ratio)
+            if schedule == "hold_cosine_iter":
+                hold = args.sam_lr_hold_steps
+                floor = args.sam_lr_floor_step
+                sam_iteration_scheduler = HoldCosineIterationLR(
+                    optimizer, args.sam_lr_hold_epochs * steps_per_epoch if hold is None else hold,
+                    args.sam_lr_floor_epoch * steps_per_epoch if floor is None else floor, args.sam_lr_floor_ratio)
+                if is_main:
+                    print(f"[LR] synchronized Adam updates: hold through {sam_iteration_scheduler.hold_steps}, "
+                          f"reach floor at {sam_iteration_scheduler.floor_step}; "
+                          f"initial batches per rank per epoch={steps_per_epoch}", flush=True)
+            else:
+                sam_iteration_scheduler = HoldCosineEpochLR(
+                    optimizer, args.sam_lr_hold_epochs, args.sam_lr_floor_epoch, args.sam_lr_floor_ratio)
         else:
             sam_iteration_scheduler = WarmupStepIterationLR(
                 optimizer,
@@ -1616,7 +1651,7 @@ class Trainer:
                 ellipse_sigma=float(self.args.ellipse_sigma),
                 amp_dtype=self.amp_dtype,
                 scheduler_step=self.sam_iteration_scheduler.step
-                if isinstance(self.sam_iteration_scheduler, WarmupStepIterationLR)
+                if isinstance(self.sam_iteration_scheduler, (WarmupStepIterationLR, HoldCosineIterationLR))
                 else None,
                 global_step_start=self.global_step,
                 global_step_scale=display_step_scale,
@@ -1635,7 +1670,10 @@ class Trainer:
                 adam_state_logger=self.adam_state_logger,
                 prediction_recorder=self.prediction_recorder,
             )
-            self.global_step += len(self.data.train_loader) * display_step_scale
+            if isinstance(self.sam_iteration_scheduler, HoldCosineIterationLR):
+                self.global_step = self.sam_iteration_scheduler.step_count * display_step_scale
+            else:
+                self.global_step += len(self.data.train_loader) * display_step_scale
             eval_model = _runtime_unwrap_model(self.model)
             run_detect = (
                 int(self.args.detect_every) > 0 and (epoch + 1) % int(self.args.detect_every) == 0
@@ -1685,13 +1723,15 @@ class Trainer:
                     str(group.get("name", idx)): float(group["lr"])
                     for idx, group in enumerate(self.optimizer.param_groups)
                 }
+                if isinstance(self.sam_iteration_scheduler, HoldCosineIterationLR):
+                    lr_groups = self.sam_iteration_scheduler.last_update_lrs()
                 effective_mask_outer_weight = mask_outer_weight_for_epoch(epoch, epoch_weights)
                 log_line = {
                     "epoch": epoch,
                     "train": train_metrics,
                     "val": val_metrics,
                     "detection": det_metrics,
-                    "lr": self.optimizer.param_groups[0]["lr"],
+                    "lr": next(iter(lr_groups.values())),
                     "lr_groups": lr_groups,
                     "mask_effective_outer_weight": effective_mask_outer_weight,
                     "proposal_frozen": proposal_frozen,

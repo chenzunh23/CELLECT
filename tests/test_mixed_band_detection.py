@@ -149,3 +149,24 @@ def test_full_record_selector_keeps_one_band_tile_and_legacy_parent_selection():
     assert [r.name for r in selected]==[records[0].name]
     parent=filter_records_by_patches(records,{'half_coadd:Abell2744/x+00_y+00'},Path('/tmp'))
     assert [r.name for r in parent]==[r.name for r in records[:3]]
+
+
+def test_injected_detection_is_exclusive_and_merged_across_ranks():
+    centers = torch.tensor([[2., 3.], [4., 3.], [5., 4.]])
+    # Second mock (center only) is absent from the ordinary clean table.
+    injection = dict(catalog_count=1, centers=torch.tensor([[4.,3.],[5.,4.],[6.,5.]]),
+                     ignored=torch.tensor([[1.,6.]]))
+    pred = np.array([[2.,3.], [4.,3.], [6.,5.], [1.,6.], [0.,0.]], np.float32)
+    totals = _init_detection_totals(BANDS)
+    batch = dict(band_names=[['F115W']], band_centers=[[centers]], detection_injection=[[injection]])
+    with patch('astro_train_ops.detect_centers', return_value=[pred]):
+        _update_detection_totals(totals, torch.nn.Identity(), {'confidence': torch.zeros(1,1,5,8,8)},
+            batch, threshold=.5, nms_radius=1, confidence_score='max', use_ordinal_expectation=False,
+            debug_ordinal_expectation=False, center_refinement='integer', center_refinement_radius=1,
+            match_radius=2.5, band_names=BANDS, detection_linking=False)
+    metrics = _finalize_detection_totals(_merge_detection_totals([totals, totals], BANDS), band_names=BANDS)
+    assert (metrics['tp'], metrics['fn'], metrics['fp']) == (2, 0, 2)
+    mock = metrics['injected_detection']
+    assert mock['overall'] == mock['per_band']['F115W'] == dict(tp=4, fn=2, total=6,
+                                                                 completeness=4/6, ignore_matched=2)
+    assert mock['per_band']['F444W']['completeness'] is None

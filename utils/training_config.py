@@ -202,7 +202,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.01,
         help="Linear warmup fraction of optimizer updates (random init: 0.03, otherwise: 0.01).",
     )
-    parser.add_argument("--sam-lr-schedule", choices=("warmup_step", "hold_cosine"), default="warmup_step")
+    parser.add_argument("--sam-lr-schedule", choices=("warmup_step", "hold_cosine", "hold_cosine_iter"), default="warmup_step")
+    parser.add_argument("--sam-lr-hold-steps", type=int, help="Last optimizer update at peak LR (one-based).")
+    parser.add_argument("--sam-lr-floor-step", type=int, help="First optimizer update at the LR floor (one-based).")
     parser.add_argument("--sam-lr-hold-epochs", type=int, default=10)
     parser.add_argument("--sam-lr-floor-epoch", type=int, default=50)
     parser.add_argument("--sam-lr-floor-ratio", type=float, default=1 / 3)
@@ -436,10 +438,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--train-injection-variants", action="append", default=[], metavar="MANIFEST",
         help="Include sparse injection rounds after splitting the clean Zarr training set. Repeat for additional rounds.",
     )
-    parser.add_argument("--val-injection-variants", metavar="MANIFEST",
-                        help="Fixed validation source/label overlays indexed by original record name.")
+    parser.add_argument("--val-injection-variants", action="append", metavar="MANIFEST",
+                        help="Fixed validation overlays. Repeat to register additional versions.")
+    parser.add_argument("--val-injection-version", metavar="VERSION",
+                        help="Default version for unqualified validation records, or base for original data.")
+    parser.add_argument("--val-selected-only", action="store_true",
+                        help="Evaluate just the named records (standalone evaluation).")
     parser.add_argument("--val-injected-records", metavar="FILE",
-                        help="Exact validation record names to replace, one per line (# comments allowed).")
+                        help="Record name, optionally followed by a tab and variant ID or base.")
     parser.add_argument(
         "--train-patches-file",
         default=None,
@@ -838,10 +844,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ddp-progress-step-mode",
         choices=("global", "rank"),
-        default="global",
+        default=None,
         help=(
             "DDP tqdm/W&B x-axis convention. global advances by world_size per synchronized iteration; "
-            "rank restores the original per-rank step count. This does not affect optimization or scheduling."
+            "rank counts one optimizer update per synchronized iteration. The iteration cosine schedule "
+            "defaults to rank, other schedules to global. This only affects the displayed step."
         ),
     )
     parser.add_argument(
@@ -884,10 +891,15 @@ def _parse_training_args(argv: Sequence[str] | None = None) -> argparse.Namespac
         parser.set_defaults(**{k: v for k, v in saved.items() if k in allowed})
     if recipe.sam_init == "random" and "sam_warmup_ratio" not in saved:
         parser.set_defaults(sam_warmup_ratio=0.03)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.ddp_progress_step_mode is None:
+        args.ddp_progress_step_mode = "rank" if args.sam_lr_schedule == "hold_cosine_iter" else "global"
+    return args
 
 
 def validate_training_args(args: argparse.Namespace) -> None:
+    if (args.sam_lr_hold_steps is not None or args.sam_lr_floor_step is not None) and args.sam_lr_schedule != "hold_cosine_iter":
+        raise ValueError("Explicit cosine update boundaries require --sam-lr-schedule hold_cosine_iter")
     if args.fixed_val_count < 1 or args.fixed_val_max_masks < 0:
         raise ValueError('Fixed probes require count>=1 and max-masks>=0')
     if not args.fixed_val_thresholds or any(not np.isfinite(t) or t <= 0 for t in args.fixed_val_thresholds):

@@ -131,6 +131,39 @@ class TrainInjectionVariantsTest(unittest.TestCase):
                 select_validation_variants(records[:1], manifest, selection)
             self.assertEqual(select_validation_variants(records[:1], manifest, selection, require_all=False), records[:1])
 
+    def test_explicit_validation_versions_and_paired_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = _fixture(root)
+            records = discover_zarr_image_records(source, bands=[])
+            variants = json.loads(_manifest(root, source, indices=(1,)).read_text())['variants']
+            manifests = []
+            for entry in variants:
+                target = Path(entry['path'])
+                attrs = target / '.zattrs'
+                doc = json.loads(attrs.read_text())
+                doc['compact_injection'] = {'summary': {'changed_indices': [1]}}
+                attrs.write_text(json.dumps(doc))
+                finalize_overlay(target)
+                path = root / (entry['variant_id'] + '.json')
+                path.write_text(json.dumps(dict(schema='fixed_validation_injections_v1',
+                    records=[dict(entry, name=records[1].name, index=1)])))
+                manifests.append(path)
+            selection = root / 'selected.txt'
+            selection.write_text(records[1].name)
+            with self.assertRaisesRegex(ValueError, 'Select a valid injection version'):
+                select_validation_variants(records, manifests, selection)
+            for version, value in [('round1', 1), ('round2', 2), ('base', 0)]:
+                result = select_validation_variants(records, manifests, selection,
+                    default_version=version, selected_only=True)
+                self.assertEqual([r.name for r in result], [records[1].name])
+                self.assertEqual(float(ZarrCutoutDataset(result)[0]['image'][0, 0, 2, 2]), value)
+            selection.write_text(f'{records[0].name}\tbase\n{records[1].name}\tround2\n')
+            result = select_validation_variants(records, manifests, selection,
+                default_version='round1', selected_only=True)
+            self.assertEqual(result[0], records[0])
+            self.assertEqual(float(ZarrCutoutDataset(result)[1]['image'][0, 0, 2, 2]), 2)
+
     def test_xor_exact_bits_legacy_values_and_chained_rounds(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);source=_fixture(root)

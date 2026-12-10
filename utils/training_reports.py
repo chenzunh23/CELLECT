@@ -1,7 +1,7 @@
 """Evaluation catalogs, prediction visualizations, and W&B epoch metrics."""
 from __future__ import annotations
 
-from utils.detection_metadata import sample_band_name, valid_predictions
+from utils.detection_metadata import grouped_matches, injection_truth, sample_band_name, valid_predictions
 import csv
 import json
 from pathlib import Path
@@ -27,7 +27,6 @@ from utils.train_eval_utils import (
     band_name as _band_name,
     flat_per_band_outputs as _flat_per_band_outputs,
     format_float as _format_float,
-    greedy_point_mapping as _greedy_point_mapping,
     point_in_mask_np as _point_in_mask_np,
     radec_from_wcs as _radec_from_wcs,
     wcs_for_path as _wcs_for_path,
@@ -215,13 +214,6 @@ def _write_eval_sources_csv(
         scale = float(scale) if scale is not None else float(pixel_scale_arcsec)
         clean_xy = _batch_centers(batch, item_idx, band_idx, "centers", "band_centers")
         ordinary_xy = _batch_centers(batch, item_idx, band_idx, "ignore_centers", "band_ignore_centers")
-        strict_center_xy = _batch_centers(
-            batch,
-            item_idx,
-            band_idx,
-            "strict_center_only_centers",
-            "band_strict_center_only_centers",
-        )
         strict_ignore_xy = _batch_centers(batch, item_idx, band_idx, "strict_ignore_centers", "band_strict_ignore_centers")
         ordinary_xy = np.unique(
             np.concatenate([ordinary_xy, strict_ignore_xy], axis=0),
@@ -230,16 +222,8 @@ def _write_eval_sources_csv(
         clean_ids = _batch_ids(batch, item_idx, band_idx)
         clean_mask = _batch_mask(batch, item_idx, band_idx, "clean_mask", "band_clean_mask")
         background_mask = _batch_mask(batch, item_idx, band_idx, "background_mask", "band_background_mask")
-        clean_map, clean_dist = _greedy_point_mapping(pred_xy, clean_xy, match_radius)
-        unmatched = [idx for idx in range(len(pred_xy)) if idx not in clean_map]
-        if unmatched:
-            unmatched_xy = pred_xy[np.asarray(unmatched, dtype=np.int64)]
-            ordinary_rel_map, ordinary_rel_dist = _greedy_point_mapping(unmatched_xy, ordinary_xy, match_radius)
-            ordinary_map = {unmatched[rel_idx]: gt_idx for rel_idx, gt_idx in ordinary_rel_map.items()}
-            ordinary_dist = {unmatched[rel_idx]: dist for rel_idx, dist in ordinary_rel_dist.items()}
-        else:
-            ordinary_map = {}
-            ordinary_dist = {}
+        injected = injection_truth(batch, item_idx, max(band_idx, 0))
+        matches, _, _ = grouped_matches(pred_xy, clean_xy, ordinary_xy, match_radius, injected)
 
         infos: list[dict[str, object]] = []
         for pred_idx, xy in enumerate(pred_xy):
@@ -253,26 +237,17 @@ def _write_eval_sources_csv(
                 "match_x_local": "",
                 "match_y_local": "",
             }
-            if pred_idx in clean_map:
-                gt_idx = clean_map[pred_idx]
-                info["match_status"] = "clean_tp"
-                info["matched_catalog"] = "clean"
-                info["matched_source_index"] = int(gt_idx)
-                if gt_idx < len(clean_ids):
+            if pred_idx in matches:
+                group, gt_idx, distance, point = matches[pred_idx]
+                info.update(match_status=("injected_ignore" if group == "injected_ignore" else group + "_tp"),
+                            matched_catalog=group, matched_source_index=int(gt_idx),
+                            match_distance_pix=_format_float(distance, 6),
+                            match_distance_arcsec=_format_float(distance * scale, 6),
+                            match_x_local=float(point[0]), match_y_local=float(point[1]))
+                if group == "clean" and gt_idx < len(clean_ids):
                     info["matched_source_id"] = str(clean_ids[gt_idx])
-                info["match_distance_pix"] = _format_float(clean_dist[pred_idx], 6)
-                info["match_distance_arcsec"] = _format_float(clean_dist[pred_idx] * scale, 6)
-                info["match_x_local"] = float(clean_xy[gt_idx, 0])
-                info["match_y_local"] = float(clean_xy[gt_idx, 1])
-            elif pred_idx in ordinary_map:
-                gt_idx = ordinary_map[pred_idx]
-                info["match_status"] = "ordinary_ignore_tp"
-                info["matched_catalog"] = "ordinary_ignore"
-                info["matched_source_index"] = int(gt_idx)
-                info["match_distance_pix"] = _format_float(ordinary_dist[pred_idx], 6)
-                info["match_distance_arcsec"] = _format_float(ordinary_dist[pred_idx] * scale, 6)
-                info["match_x_local"] = float(ordinary_xy[gt_idx, 0])
-                info["match_y_local"] = float(ordinary_xy[gt_idx, 1])
+                elif group == "injected":
+                    info["matched_source_id"] = str(int(injected["ids"][gt_idx]))
             elif _point_in_mask_np(clean_mask, xy[0], xy[1]) or _point_in_mask_np(background_mask, xy[0], xy[1]):
                 info["match_status"] = "fp_clean_background"
             else:
@@ -482,4 +457,9 @@ def wandb_epoch_metrics(record, *, step, weights, args, run_detect):
             for key, value in bucket.items():
                 if isinstance(value, (int, float)):
                     metrics[f"detection/val/{band}/{key}"] = float(value)
+        injections = detection.get("injected_detection", {})
+        for band, bucket in {"overall": injections.get("overall", {}), **injections.get("per_band", {})}.items():
+            for key, value in bucket.items():
+                if value is not None:
+                    metrics[f"injected_detection/val/{band}/{key}"] = value
     return metrics

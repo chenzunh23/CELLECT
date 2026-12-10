@@ -945,6 +945,25 @@ class ZarrCutoutDataset(Dataset):
                     source_centers[:, 0] = float(width - 1) - source_centers[:, 0]
                     source_values[:, 2] = -source_values[:, 2]
 
+        # Compact overlays append synthetic rows after the original rows of each tile.
+        # Native catalogue IDs can be arbitrarily large, so use the base-store offsets.
+        injection = None
+        overlay = reader.attrs.get("cellect_overlay")
+        if overlay and reader.attrs.get("compact_injection") and not self.augment:
+            base = _reader(str(overlay["source"]))
+            native_counts = np.diff(base.read_full_small("source_offsets")[sample_idx])
+            native_strict = (np.diff(base.read_full_small("strict_center_only_offsets")[sample_idx])
+                             if base.has_array("strict_center_only_offsets") else np.zeros_like(native_counts))
+            ignored = np.empty((0, 2), np.float32)
+            if reader.has_array("injection_ignore_offsets"):
+                start, end = reader.read_full_small("injection_ignore_offsets")[sample_idx:sample_idx+2]
+                ignored = reader.read_full_small("injection_ignore_xy")[start:end]
+            injection = []
+            for b, (n, ns) in enumerate(zip(native_counts, native_strict, strict=True)):
+                injection.append(dict(catalog_count=int(n),
+                    centers=torch.cat((band_centers[b][n:], band_strict_center_only_centers[b][ns:])),
+                    ids=torch.cat((band_ids[b][n:], band_strict_center_only_ids[b][ns:])),
+                    ignored=torch.from_numpy(ignored.copy())))
         primary = band_targets[0]
         shape_source_centers = band_shape_source_centers[0]
         shape_source_values = band_shape_source_values[0]
@@ -952,6 +971,7 @@ class ZarrCutoutDataset(Dataset):
         shape_source_ids = band_shape_source_ids[0]
         return {
             "image": image,
+            "detection_injection": injection,
             "proposal_metadata": {key:reader.attrs.get(key) for key in
                 ('confidence_config','image_fits','reference_fits','patch','dataset',
                  'mask_moment_policy','mask_moment_weak_snr_threshold')},

@@ -787,6 +787,7 @@ def _merge_detection_totals(items: Sequence[Dict[str, object]], band_names: Sequ
     for item in items:
         merged["linking_enabled"] = bool(merged["linking_enabled"] or item.get("linking_enabled", False))
         for key in (
+            "injected_tp", "injected_fn", "injected_ignore_matched",
             "samples",
             "tp",
             "fp",
@@ -824,6 +825,7 @@ def _merge_detection_totals(items: Sequence[Dict[str, object]], band_names: Sequ
                 )
                 assert isinstance(bucket, dict)
                 for count_key in (
+                    "injected_tp", "injected_fn", "injected_ignore_matched",
                     "samples",
                     "tp",
                     "fp",
@@ -977,4 +979,10 @@ def _finalize_detection_totals(
     result["samples"] = int(totals.get("samples", 0))
     result["linking_enabled"] = bool(totals.get("linking_enabled", False))
     result["overall"] = {key: result[key] for key in ("samples", "tp", "fp", "fn", "precision", "recall", "f1")}
+    def injected_counts(counts):
+        tp, fn = int(counts.get("injected_tp", 0)), int(counts.get("injected_fn", 0))
+        return dict(tp=tp, fn=fn, total=tp+fn, completeness=tp/(tp+fn) if tp+fn else None,
+                    ignore_matched=int(counts.get("injected_ignore_matched", 0)))
+    result["injected_detection"] = dict(overall=injected_counts(totals),
+        per_band={band: injected_counts(bucket) for band, bucket in per_band_counts.items()})
     return result

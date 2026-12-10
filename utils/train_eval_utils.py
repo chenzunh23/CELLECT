@@ -535,6 +535,60 @@ class HoldCosineEpochLR:
         self.set_epoch(state["epoch"])
 
 
+class HoldCosineIterationLR:
+    """Prepare the LR for the next Adam update, with one tick per synchronized batch."""
+
+    def __init__(self, optimizer, hold_steps, floor_step, floor_ratio):
+        if not (1 <= hold_steps < floor_step and 0 < floor_ratio <= 1):
+            raise ValueError("Require 1 <= hold_steps < floor_step and 0 < floor_ratio <= 1")
+        self.optimizer = optimizer
+        self.hold_steps = int(hold_steps)
+        self.floor_step = int(floor_step)
+        self.floor_ratio = float(floor_ratio)
+        self.step_count = 0
+        for group in optimizer.param_groups:
+            group.setdefault("base_lr", group["lr"])
+        self._prepare_next_update()
+
+    def _multiplier(self, update):
+        if update <= self.hold_steps:
+            return 1.0
+        if update >= self.floor_step:
+            return self.floor_ratio
+        t = (update - self.hold_steps) / (self.floor_step - self.hold_steps)
+        return self.floor_ratio + (1 - self.floor_ratio) * (1 + np.cos(np.pi * t)) / 2
+
+    def _prepare_next_update(self):
+        ratio = self._multiplier(self.step_count + 1)
+        for group in self.optimizer.param_groups:
+            group["lr"] = float(group["base_lr"] * ratio)
+
+    def last_update_lrs(self):
+        ratio = self._multiplier(self.step_count)
+        return {group["name"]: float(group["base_lr"] * ratio) for group in self.optimizer.param_groups}
+
+    def step(self):
+        self.step_count += 1
+        self._prepare_next_update()
+
+    def state_dict(self):
+        return dict(type="hold_cosine_iter", hold_steps=self.hold_steps, floor_step=self.floor_step,
+                    floor_ratio=self.floor_ratio, step_count=self.step_count,
+                    group_base_lrs={g["name"]: g["base_lr"] for g in self.optimizer.param_groups})
+
+    def load_state_dict(self, state):
+        config = self.state_dict()
+        for key in ("type", "hold_steps", "floor_step", "floor_ratio"):
+            if state.get(key) != config[key]:
+                raise ValueError(f"Different cosine schedule in checkpoint: {key}")
+        if type(state["step_count"]) is not int or state["step_count"] < 0:
+            raise ValueError("Invalid completed optimizer step count")
+        self.step_count = state["step_count"]
+        for group in self.optimizer.param_groups:
+            group["base_lr"] = state["group_base_lrs"][group["name"]]
+        self._prepare_next_update()
+
+
 class WarmupStepIterationLR:
     """Iteration-wise linear warmup followed by multiplicative step decay."""
 

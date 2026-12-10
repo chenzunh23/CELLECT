@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd /home/czh23/CELLECT
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 PYTHON=${PYTHON:-/home/czh23/miniconda3/envs/cellect/bin/python}
 HSC_ROOT=${HSC_ROOT:-}
 SPACE_ROOT=${SPACE_ROOT:-}
@@ -80,11 +80,13 @@ esac
 case "${SAM_LR_SCHEDULE:-warmup_step}" in
   warmup_step) schedule=(--sam-lr-drop-fractions 0.7 0.9 --sam-lr-drop-gamma 0.1
     --sam-lr-phase2-epoch 50 --sam-encoder-lr-after 0 --sam-head-lr-after 0) ;;
-  hold_cosine) schedule=(--sam-lr-schedule hold_cosine --sam-lr-phase2-epoch -1
+  hold_cosine|hold_cosine_iter) schedule=(--sam-lr-schedule "$SAM_LR_SCHEDULE" --sam-lr-phase2-epoch -1
     --sam-lr-hold-epochs "${SAM_LR_HOLD_EPOCHS:-10}" --sam-lr-floor-epoch "${SAM_LR_FLOOR_EPOCH:-50}"
     --sam-lr-floor-ratio "${SAM_LR_FLOOR_RATIO:-0.3333333333333333}") ;;
   *) echo "Unknown SAM_LR_SCHEDULE" >&2; exit 2 ;;
 esac
+if [[ -n ${SAM_LR_HOLD_STEPS:-} ]]; then schedule+=(--sam-lr-hold-steps "$SAM_LR_HOLD_STEPS"); fi
+if [[ -n ${SAM_LR_FLOOR_STEP:-} ]]; then schedule+=(--sam-lr-floor-step "$SAM_LR_FLOOR_STEP"); fi
 common=(--mode "$MODE" --data-format zarr --root "$ROOT" --bands all --checkpoint "${CHECKPOINT:-}"
   --dataset-sources all --fits-hdu 1
   --zarr-random-image-batches --zarr-chunk-local-batches --zarr-worker-owned-chunks
@@ -139,10 +141,11 @@ common=(--mode "$MODE" --data-format zarr --root "$ROOT" --bands all --checkpoin
   --mask-supervision-weight "${MASK_SUPERVISION_WEIGHT:-1}" --mask-bce-weight "${MASK_BCE_WEIGHT:-2}" --mask-dice-weight "${MASK_DICE_WEIGHT:-2}"
   --mask-outside-kron-scale 1.5 --mask-area-ratio-lower 0.05 --mask-area-ratio-upper 2
   --mask-min-area-px 6 --mask-max-area-ratio 0.8 
-  --ddp-static-graph off --ddp-progress-step-mode global --ddp-timeout-minutes 60
+  --ddp-static-graph off --ddp-timeout-minutes 60
   --wandb-project Astro_CELLECT2D_SAM --wandb-log-interval 10
   --wandb-run-name "$WANDB_RUN_NAME"
   --wandb-mode "${WANDB_MODE:-online}")
+if [[ -n ${DDP_PROGRESS_STEP_MODE:-} ]]; then common+=(--ddp-progress-step-mode "$DDP_PROGRESS_STEP_MODE"); fi
 if [[ -n ${CONFIDENCE_THRESHOLD:-} ]]; then common+=(--confidence-threshold "$CONFIDENCE_THRESHOLD"); fi
 if [[ -n "$HSC_ROOT" ]]; then common+=(--hsc-zarr-root "$HSC_ROOT"); fi
 case "${INCLUDE_GRID_GAP_TILES:-0}" in

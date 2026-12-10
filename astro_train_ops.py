@@ -14,7 +14,7 @@ from utils.detection_postprocess import (
     _as_center_array,
     build_adjacent_mutual_link_components,
 )
-from utils.detection_metadata import sample_band_name, valid_predictions
+from utils.detection_metadata import grouped_matches, injection_truth, sample_band_name, valid_predictions
 from utils.hang_debug import watch_training_hangs
 
 import math
@@ -786,35 +786,19 @@ def match_clean_and_ordinary_ignore(
     radius: float,
     *,
     clean_region_masks: Sequence[Optional[Tensor]] = (),
+    injection=None,
 ) -> Dict[str, int]:
-    clean_pred, clean_gt = match_point_indices(pred_xy, clean_gt_xy, radius)
-    unmatched_indices = [idx for idx in range(len(pred_xy)) if idx not in clean_pred]
-    if unmatched_indices:
-        unmatched_pred = pred_xy[np.asarray(unmatched_indices, dtype=np.int64)]
-    else:
-        unmatched_pred = np.zeros((0, 2), dtype=np.float32)
-    ordinary_pred_rel, ordinary_gt = match_point_indices(unmatched_pred, ordinary_ignore_xy, radius)
-    ordinary_pred = {unmatched_indices[idx] for idx in ordinary_pred_rel}
-    clean_tp = len(clean_pred)
-    ordinary_tp = len(ordinary_pred)
-    unmatched_after_all = [
-        idx for idx in range(len(pred_xy))
-        if idx not in clean_pred and idx not in ordinary_pred
-    ]
-    if unmatched_after_all:
-        unmatched_after_all_xy = pred_xy[np.asarray(unmatched_after_all, dtype=np.int64)]
-    else:
-        unmatched_after_all_xy = np.zeros((0, 2), dtype=np.float32)
-    clean_region_fp = _count_points_in_masks(unmatched_after_all_xy, clean_region_masks)
-    return {
-        "tp": clean_tp,
-        "fp": int(len(pred_xy) - clean_tp - ordinary_tp),
-        "clean_region_fp": int(clean_region_fp),
-        "fn": int(len(clean_gt_xy) - len(clean_gt)),
-        "ordinary_ignore_tp": ordinary_tp,
-        "ordinary_ignore_fn": int(len(ordinary_ignore_xy) - len(ordinary_gt)),
-        "ordinary_ignore_total": int(len(ordinary_ignore_xy)),
-    }
+    _, counts, unmatched = grouped_matches(pred_xy, clean_gt_xy, ordinary_ignore_xy, radius, injection)
+    tp, fn = counts["clean"]
+    ordinary_tp, ordinary_fn = counts["ordinary_ignore"]
+    result = dict(tp=tp, fn=fn, fp=len(unmatched),
+                  clean_region_fp=int(_count_points_in_masks(pred_xy[unmatched], clean_region_masks)),
+                  ordinary_ignore_tp=ordinary_tp, ordinary_ignore_fn=ordinary_fn,
+                  ordinary_ignore_total=ordinary_tp + ordinary_fn)
+    if injection is not None:
+        result["injected_tp"], result["injected_fn"] = counts["injected"]
+        result["injected_ignore_matched"] = counts["injected_ignore"][0]
+    return result
 
 
 def _update_detection_totals(
@@ -1013,7 +997,10 @@ def _update_detection_totals(
             ordinary_np,
             match_radius,
             clean_region_masks=(clean_mask, background_mask),
+            injection=injection_truth(batch, map_idx // max(band_count, 1), int(band_idx or 0)),
         )
+        for key in ("injected_tp", "injected_fn", "injected_ignore_matched"):
+            totals[key] = totals.get(key, 0) + counts_now.get(key, 0)
         totals["tp"] = int(totals["tp"]) + int(counts_now["tp"])
         totals["fp"] = int(totals["fp"]) + int(counts_now["fp"])
         totals["clean_region_fp"] = int(totals["clean_region_fp"]) + int(counts_now["clean_region_fp"])
@@ -1039,6 +1026,8 @@ def _update_detection_totals(
                 },
             )
             assert isinstance(counts, dict)
+            for key in ("injected_tp", "injected_fn", "injected_ignore_matched"):
+                counts[key] = counts.get(key, 0) + counts_now.get(key, 0)
             counts["samples"] = int(counts.get("samples", 0)) + 1
             counts["tp"] = int(counts.get("tp", 0)) + int(counts_now["tp"])
             counts["fp"] = int(counts.get("fp", 0)) + int(counts_now["fp"])
@@ -1353,6 +1342,7 @@ def run_epoch(
             _sync_debug(debug_this_batch)
             t_backward = time.perf_counter()
             _phase_debug(debug_print, "backward", t_backward - t_extra_loss)
+            used_lrs = [float(group["lr"]) for group in optimizer.param_groups]
             optimizer.step()
             if adam_state_logger is not None:
                 adam_state_logger.maybe_log(base_model, optimizer,
@@ -1464,8 +1454,8 @@ def run_epoch(
             if optimizer is not None:
                 for group_idx, group in enumerate(optimizer.param_groups):
                     name = str(group.get("name", group_idx))
-                    local_metrics[f"lr/{name}"] = float(group["lr"])
-                local_metrics["lr"] = float(optimizer.param_groups[0]["lr"])
+                    local_metrics[f"lr/{name}"] = used_lrs[group_idx]
+                local_metrics["lr"] = used_lrs[0]
             local_metrics["prompt/predicted_ratio"] = float(prompt_ratio)
             local_metrics["prompt/gt_ratio"] = float(1.0 - prompt_ratio)
             local_metrics["proposal/frozen"] = float(bool(freeze_sam_proposal))

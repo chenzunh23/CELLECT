@@ -65,6 +65,8 @@ def restore_training(state, optimizer, scheduler, *, device, train_digest, loade
         raise ValueError('Full resume requires the same ordered training records and batches per epoch')
     if (scheduler is None) != (state['scheduler'] is None):
         raise ValueError('Resume scheduler type does not match')
+    if scheduler is not None and scheduler.state_dict().get('type') != state['scheduler'].get('type'):
+        raise ValueError('Resume scheduler type does not match the checkpoint')
     if scheduler is not None and 'total_steps' in state['scheduler']:
         # Epoch count is the ORIGINAL total budget, not additional epochs.
         expected = scheduler.state_dict()
