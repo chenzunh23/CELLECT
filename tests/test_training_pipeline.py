@@ -37,6 +37,7 @@ def training_args(*options):
             "disabled",
             "--detect-every",
             "0",
+            "--no-fixed-val-probes-enabled",
             "--fixed-val-names",
             *options,
         ]

@@ -431,11 +431,11 @@ def create_prediction_recorder(args, out_dir, *, distributed, world_size):
     prediction_recorder = None
     if args.prediction_trace_script:
         import importlib.util
-        spec = importlib.util.spec_from_file_location('external_prediction_trace', _expand_path(args.prediction_trace_script))
-        plugin = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(plugin)
         trace_error = None
         try:
+            spec = importlib.util.spec_from_file_location('external_prediction_trace', _expand_path(args.prediction_trace_script))
+            plugin = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(plugin)
             prediction_recorder = plugin.Recorder(config=args.prediction_trace_probes,
                 output_dir=args.prediction_trace_output or str(out_dir/'prediction_trace'),
                 epochs=args.prediction_trace_epochs, start_step=args.prediction_trace_start_step,
@@ -447,6 +447,10 @@ def create_prediction_recorder(args, out_dir, *, distributed, world_size):
             trace_errors = [None] * world_size
             dist.all_gather_object(trace_errors, trace_error)
         if any(trace_errors):raise RuntimeError(f'Prediction trace initialization failed: {trace_errors}')
+    if prediction_recorder is not None:
+        from utils.fixed_prediction_probes import ArtifactTraceRecorder
+        prediction_recorder = ArtifactTraceRecorder(prediction_recorder, args,
+            args.prediction_trace_output or str(out_dir/'prediction_trace'))
     return prediction_recorder
 
 

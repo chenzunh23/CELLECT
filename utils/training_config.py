@@ -95,6 +95,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument('--prediction-trace-start-step', type=int, default=1)
     parser.add_argument('--prediction-trace-end-step', type=int, default=None)
     parser.add_argument('--prediction-trace-interval', type=int, default=1)
+    parser.add_argument('--fixed-val-probes-enabled', action=argparse.BooleanOptionalAction, default=True,
+                        help='Save fixed prediction probes after every validation (rank zero only).')
+    parser.add_argument('--fixed-val-probes', default=None,
+                        help='1127-compatible prepared probes JSON; falls back to prediction-trace-probes, then stable val records.')
+    parser.add_argument('--fixed-val-quicklook', action=argparse.BooleanOptionalAction, default=True,
+                        help='Render a lightweight PNG per validation probe (never per dynamics step).')
+    parser.add_argument('--fixed-val-count', type=int, default=2,
+                        help='Number of stable, spatially spread val records when no prepared JSON is supplied.')
+    parser.add_argument('--fixed-val-thresholds', nargs='+', type=float, default=[0.1, 0.3, 0.5],
+                        help='Debug detection thresholds; masks decoded once at lowest threshold, capped per image.')
+    parser.add_argument('--fixed-val-max-masks', type=int, default=16,
+                        help='Maximum SAM prompts per probe snapshot; all three candidates saved. 0 saves dense maps only.')
     parser.add_argument("--wandb-project", default="Astro_CELLECT2D_SAM")
     parser.add_argument('--adam-state-log', action=argparse.BooleanOptionalAction, default=False,
                         help='Log module-level Adam moments and adaptive update summaries to W&B and local JSONL.')
@@ -420,6 +432,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "group per selector using --seed, e.g. denoised:3,4@group_02 or denoised:3,4@random."
         ),
     )
+    parser.add_argument(
+        "--train-injection-variants", action="append", default=[], metavar="MANIFEST",
+        help="Include sparse injection rounds after splitting the clean Zarr training set. Repeat for additional rounds.",
+    )
+    parser.add_argument("--val-injection-variants", metavar="MANIFEST",
+                        help="Fixed validation source/label overlays indexed by original record name.")
+    parser.add_argument("--val-injected-records", metavar="FILE",
+                        help="Exact validation record names to replace, one per line (# comments allowed).")
     parser.add_argument(
         "--train-patches-file",
         default=None,
@@ -868,6 +888,12 @@ def _parse_training_args(argv: Sequence[str] | None = None) -> argparse.Namespac
 
 
 def validate_training_args(args: argparse.Namespace) -> None:
+    if args.fixed_val_count < 1 or args.fixed_val_max_masks < 0:
+        raise ValueError('Fixed probes require count>=1 and max-masks>=0')
+    if not args.fixed_val_thresholds or any(not np.isfinite(t) or t <= 0 for t in args.fixed_val_thresholds):
+        raise ValueError('Fixed probe debug thresholds must be positive and finite in native detector units')
+    if args.proposal_mode == 'heatmap' and any(t > 1 for t in args.fixed_val_thresholds):
+        raise ValueError('Heatmap fixed probe debug thresholds must be in (0,1]')
     if args.stop_after_epoch is not None and (args.mode != "train" or not 1 <= args.stop_after_epoch <= args.epochs):
         raise ValueError('--stop-after-epoch requires training and an epoch in 1..--epochs')
     if any(args.mode != 'train' or not 1 <= epoch <= (args.stop_after_epoch or args.epochs)

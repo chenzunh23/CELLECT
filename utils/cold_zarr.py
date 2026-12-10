@@ -136,7 +136,23 @@ def cold_archive(path: Path):
 def read_zarr_file(store: Path, relative: str):
     if is_cold_zarr(store):
         return cold_archive(store).read(relative)
-    return (store / relative).read_bytes()
+    local = store / relative
+    if local.is_file():
+        return local.read_bytes()
+    attrs_path = store / ".zattrs"
+    if relative != ".zattrs" and attrs_path.is_file():
+        overlay = json.loads(attrs_path.read_bytes()).get("cellect_overlay")
+        if overlay:
+            if overlay.get("format") != "cellect-zarr-overlay-v1":
+                raise ValueError(f"Unsupported Zarr overlay: {store}")
+            source = Path(overlay["source"])
+            if not source.is_absolute():
+                source = store / source
+            source = source.resolve()
+            if source == store.resolve():
+                raise ValueError(f"Self-referencing Zarr overlay: {store}")
+            return read_zarr_file(source, relative)
+    return local.read_bytes()
 
 
 def read_zarr_store_attrs(store: Path) -> dict:

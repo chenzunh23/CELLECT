@@ -259,6 +259,12 @@ else
   echo 'MODE must be train or eval' >&2; exit 1
 fi
 launcher=("$PYTHON")
+if [[ -n ${FIXED_VAL_PROBES:-} ]]; then common+=(--fixed-val-probes "$FIXED_VAL_PROBES"); fi
+if [[ -n ${FIXED_VAL_MAX_MASKS:-} ]]; then common+=(--fixed-val-max-masks "$FIXED_VAL_MAX_MASKS"); fi
+if [[ -n ${FIXED_VAL_THRESHOLDS:-} ]]; then
+  read -r -a fixed_probe_thresholds <<< "$FIXED_VAL_THRESHOLDS"
+  common+=(--fixed-val-thresholds "${fixed_probe_thresholds[@]}")
+fi
 if (( NPROC > 1 )); then
   launcher+=(-m torch.distributed.run --standalone --nproc_per_node "$NPROC")
 fi

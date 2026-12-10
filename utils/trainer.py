@@ -74,6 +74,7 @@ from utils.train_eval_utils import (
 )
 from utils.training_resume import (
     atomic_save,
+    capture_rng,
     gather_rng,
     records_digest,
     restore_rng,
@@ -579,6 +580,32 @@ def build_dataloaders(args, *, root, out_dir, distributed, rank, world_size, is_
     if args.mode == "eval":
         train_records = []
         val_records = records
+    elif getattr(args, "train_injection_variants", None):
+        if args.data_format != "zarr" or not args.zarr_random_image_batches:
+            raise ValueError("--train-injection-variants requires single-band Zarr image batches")
+        from utils.train_injection_variants import expand_training_variants
+
+        original_count = len(train_records)
+        train_records = expand_training_variants(train_records, args.train_injection_variants)
+        if is_main:
+            print(f"Training uses {original_count} original records and "
+                  f"{len(train_records) - original_count} injection variants.", flush=True)
+    val_manifest = getattr(args, "val_injection_variants", None)
+    val_selection = getattr(args, "val_injected_records", None)
+    if val_manifest or val_selection:
+        if not (val_manifest and val_selection and args.data_format == "zarr" and args.zarr_random_image_batches):
+            raise ValueError("Fixed validation injections require single-band Zarr, --val-injection-variants and --val-injected-records")
+        from utils.train_injection_variants import select_validation_variants
+
+        original_val = val_records
+        val_records = select_validation_variants(original_val, val_manifest, val_selection,
+                                                  require_all=args.mode == "train")
+        if is_main:
+            selected = [rec.name for orig, rec in zip(original_val, val_records) if orig.image_paths != rec.image_paths]
+            print(f"Validation uses {len(selected)} fixed injected and "
+                  f"{len(val_records) - len(selected)} original records.", flush=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "validation_injected_records.txt").write_text("".join(n + "\n" for n in selected))
     if args.proposal_mode == "heatmap" and args.heatmap_sigma_mode == "psf-ee":
         from preprocessing.utils.heatmap_sigma import resolve_sigma
         from astro_train_zarr_data import _parse_zarr_uri
@@ -1112,6 +1139,7 @@ class Trainer:
         self.gradient_run = gradient_run
         self.adam_state_logger = adam_state_logger
         self.prediction_recorder = prediction_recorder
+        self.fixed_validation_probes = None
         self.start_epoch = self.global_step = 0
         self.best_val = float("inf")
         self.sam_phase2_applied = False
@@ -1353,6 +1381,22 @@ class Trainer:
             distributed=self.distributed,
             world_size=self.world_size,
         )
+        from utils.fixed_prediction_probes import FixedValidationProbes
+        probe_error = None
+        try:
+            probe_rng = capture_rng(self.device)
+            try:
+                self.fixed_validation_probes = FixedValidationProbes(self.args, self.out_dir, self.data)
+            finally:
+                restore_rng(probe_rng, self.device)
+        except Exception as exc:
+            probe_error = repr(exc)
+        probe_errors = [probe_error]
+        if self.distributed:
+            probe_errors = [None] * self.world_size
+            dist.all_gather_object(probe_errors, probe_error)
+        if any(probe_errors):
+            raise RuntimeError(f'Fixed validation probe initialization failed: {probe_errors}')
         if self.resume_rng is not None:
             restore_rng(self.resume_rng, self.device)
             self.resume_rng = None
@@ -1382,6 +1426,10 @@ class Trainer:
             distributed=False,
             show_progress=self.is_main,
         )
+        from utils.train_ops_utils import model_forward_with_batch_context
+        if self.fixed_validation_probes is not None:
+            self.fixed_validation_probes.capture(_runtime_unwrap_model(self.model), epoch=0,
+                device=self.device, amp_dtype=self.amp_dtype, forward_fn=model_forward_with_batch_context)
         if self.is_main:
             if not self.args.no_eval_sources_csv:
                 eval_csv = (
@@ -1616,6 +1664,10 @@ class Trainer:
                 distributed=self.distributed,
                 show_progress=self.is_main,
             )
+            from utils.train_ops_utils import model_forward_with_batch_context
+            if self.fixed_validation_probes is not None:
+                self.fixed_validation_probes.capture(eval_model, epoch=epoch, device=self.device,
+                    amp_dtype=self.amp_dtype, forward_fn=model_forward_with_batch_context)
             if not run_detect:
                 det_metrics = {
                     "skipped": True,

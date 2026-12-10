@@ -60,7 +60,11 @@ class PatchZarrReader:
             if self._cold:
                 self._presence[name] = f"{name}/.zarray" in cold_archive(self.root).entries
             else:
-                self._presence[name] = (self.root / name / ".zarray").is_file()
+                try:
+                    read_zarr_file(self.root, f"{name}/.zarray")
+                    self._presence[name] = True
+                except FileNotFoundError:
+                    self._presence[name] = False
         return self._presence[name]
 
     def meta(self, name: str) -> _ArrayMeta:
@@ -80,9 +84,37 @@ class PatchZarrReader:
 
     def _read_chunk(self, name: str, index: Sequence[int]):
         key = name + "/" + ".".join(str(int(v)) for v in index)
+        local_meta = self.root / name / ".zarray"
+        if self.attrs.get("cellect_overlay") and local_meta.is_file():
+            raw = json.loads(local_meta.read_bytes())
+            if raw.get("cellect_fill_only") and not (self.root / key).is_file():
+                meta = self.meta(name)
+                shape = tuple(min(chunk, size - int(i)*chunk)
+                              for size, chunk, i in zip(meta.shape, meta.chunks, index))
+                return np.full(shape, raw.get("fill_value", 0), dtype=meta.dtype).tobytes()
         return read_zarr_file(self.root, key)
 
     def read_first_axis(self, name: str, idx: int) -> np.ndarray:
+        if self.attrs.get("cellect_overlay") and not (self.root / name / ".zarray").is_file():
+            source = Path(self.attrs["cellect_overlay"]["source"])
+            result = _reader(str(source)).read_first_axis(name, idx)
+            patch = self.root / ".sample_patches" / name / f"{int(idx)}.npz"
+            if patch.is_file():
+                with np.load(patch, allow_pickle=False) as delta:
+                    if "encoding" not in delta:
+                        result.reshape(-1)[delta["indices"]] = delta["values"]
+                    elif str(delta["encoding"].item()) == "index-delta-xor-plane-v1":
+                        indices = np.cumsum(delta["index_deltas"], dtype=np.uint64)
+                        planes = delta["xor_planes"]
+                        if (planes.shape != (result.dtype.itemsize, len(indices))
+                                or (len(indices) and (indices[-1] >= result.size
+                                    or np.any(indices[1:] <= indices[:-1])))):
+                            raise ValueError(f"Invalid sparse XOR patch: {patch}")
+                        raw = result.reshape(-1).view(np.uint8).reshape(-1, result.dtype.itemsize)
+                        raw[indices] = np.bitwise_xor(raw[indices], planes.T)
+                    else:
+                        raise ValueError(f"Unsupported sparse patch encoding: {patch}")
+            return result
         meta = self.meta(name)
         chunk0 = int(idx) // meta.chunks[0]
         local = int(idx) - chunk0 * meta.chunks[0]
@@ -113,6 +145,15 @@ class PatchZarrReader:
         if cached is not None:
             return cached
         meta = self.meta(name)
+        if (self.attrs.get("cellect_overlay")
+                and not (self.root / name / ".zarray").is_file()):
+            source = _reader(str(Path(self.attrs["cellect_overlay"]["source"])))
+            if (self.root / ".sample_patches" / name).is_dir() and 0 not in meta.shape:
+                out = np.stack([self.read_first_axis(name, i) for i in range(meta.shape[0])])
+            else:
+                out = source.read_full_small(name)
+            self._full_cache[name] = out
+            return out
         if 0 in meta.shape:
             return np.zeros(meta.shape, dtype=meta.dtype)
         chunk = np.frombuffer(self._read_chunk(name, tuple(0 for _ in meta.shape)), dtype=meta.dtype).reshape(meta.shape)
@@ -501,6 +542,9 @@ def discover_zarr_records(
                 continue
             raise
         attrs = reader.attrs
+        if attrs.get("cellect_overlay") and not manifest_path.exists():
+            print(f"[zarr] skip unpublished overlay: {store}", flush=True)
+            continue
         if attrs.get("format") == "cellect_direct_patch_zarr" and not is_cold_zarr(store) and not manifest_path.exists():
             print(f"[zarr] skip incomplete direct store without manifest: {store}", flush=True)
             continue
@@ -525,7 +569,9 @@ def discover_zarr_records(
             tile_name = tile_names[i] if i < len(tile_names) else f"sample_{i:06d}"
             if not include_grid_gap_tiles and is_gap_tile(tile_name):
                 continue
-            name = f"{tract}/{dataset_source}/{patch}/{tile_name}" if tract else f"{dataset_source}/{patch}/{tile_name}"
+            variant = attrs.get("cellect_overlay", {}).get("variant_id", "")
+            sample_name = f"{variant}/{tile_name}" if variant else tile_name
+            name = f"{tract}/{dataset_source}/{patch}/{sample_name}" if tract else f"{dataset_source}/{patch}/{sample_name}"
             records.append(
                 CutoutRecord(
                     name=name,
@@ -589,6 +635,8 @@ def _image_store_readers(root: Path, *, hsc_root=None, space_root=None):
                     print(f'[zarr] skip incomplete store without manifest: {store} ({exc})',flush=True);continue
                 raise
             attrs=reader.attrs
+            if attrs.get('cellect_overlay') and not manifest.exists():
+                print(f'[zarr] skip unpublished overlay: {store}',flush=True);continue
             if attrs.get('format')=='cellect_direct_patch_zarr' and not is_cold_zarr(store) and not manifest.exists():
                 print(f'[zarr] skip incomplete direct store without manifest: {store}',flush=True);continue
             if not attrs.get('image_level_training',False) or len(attrs.get('bands',[]))!=1:continue
@@ -688,7 +736,8 @@ def discover_zarr_image_records(
             tile_name = tile_names[i] if i < len(tile_names) else f"sample_{i:06d}"
             if not include_grid_gap_tiles and is_gap_tile(tile_name):
                 continue
-            parts = [value for value in (tract, dataset_source, patch, group, band, tile_name) if value]
+            variant = attrs.get("cellect_overlay", {}).get("variant_id", "")
+            parts = [value for value in (tract, dataset_source, patch, group, band, variant, tile_name) if value]
             record_name='/'.join(parts)
             if record_name in names:
                 raise ValueError(f'Duplicate image record from Zarr inputs: {record_name}; select one version of each dataset')
