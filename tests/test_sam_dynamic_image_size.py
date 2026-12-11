@@ -187,3 +187,25 @@ def test_dynamic_mask_loss_requests_full_original_resolution() -> None:
     )
     assert model.requested_output_size == (30, 45)
     assert torch.isfinite(losses["total"])
+
+
+def test_chunk_recomputation_preserves_decoder_and_prompt_gradients() -> None:
+    import copy
+
+    torch.manual_seed(12)
+    training = SamCellect2D(nn.Identity(), nn.Identity(), image_size=32)
+    # This decoder has no dropout or running stats. Eval with gradients gives
+    # the direct (uncheckpointed) implementation at identical weights.
+    direct = copy.deepcopy(training).eval()
+    indices = torch.tensor([1, 0, 1, 0, 0])
+    xy = torch.rand(5, 2) * 16 + 8
+    boxes = torch.cat((xy - 3, xy + 3), dim=1)
+    features = torch.randn(2, 256, 2, 2)
+    results = []
+    for model in (direct, training):
+        emb, coords, bounds = [v.detach().requires_grad_() for v in (features, xy, boxes)]
+        masks, scores = model.forward_sam_masks(emb, indices, coords, bounds, chunk_size=2)
+        (masks.square().mean() + scores.square().mean()).backward()
+        gradients = {name: parameter.grad for name, parameter in model.named_parameters()}
+        results.append((masks, scores, emb.grad, coords.grad, bounds.grad, gradients))
+    torch.testing.assert_close(results[0], results[1])

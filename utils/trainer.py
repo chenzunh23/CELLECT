@@ -1819,6 +1819,15 @@ class Trainer:
                 log_line["best_updated"] = best_updated
                 print(json.dumps(log_line, indent=2))
             _sync_distributed()
+            stop_file = os.environ.get("CELLECT_STOP_AFTER_EPOCH_FILE")
+            if stop_file:
+                stop = torch.tensor(self.is_main and Path(stop_file).is_file(), device=self.device)
+                if self.distributed:
+                    dist.broadcast(stop, src=0)
+                if stop.item():
+                    if self.is_main:
+                        print(f"Handoff requested after checkpoint for epoch {epoch + 1}", flush=True)
+                    break
 
     def train(self):
         return self.fit()

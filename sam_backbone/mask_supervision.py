@@ -130,7 +130,32 @@ def combine_prompts(mandatory, gt, pred, *, pred_ratio, max_gt=128, max_pred=128
     return result
 
 
-def partial_targets(prompts, batch, *, image_hw, mask_hw, device):
+def _pool_mask_planes(images, mask_hw):
+    if tuple(images.shape[-2:]) == tuple(mask_hw):
+        return images
+    return F.interpolate(images[:, None], size=mask_hw, mode='area')[:, 0]
+
+
+def prepare_mask_coverage(batch, *, image_hw, mask_hw, device):
+    """Pool image-level valid and trusted-sky planes once for all prompt blocks."""
+    h, w = image_hw
+    coverage = None if batch is None else batch.get('band_valid_mask')
+    sky = None if batch is None else batch.get('band_trusted_background')
+    pooled_valid = pooled_negative = None
+    if coverage is not None:
+        coverage = coverage.to(device=device, dtype=torch.float32).reshape(-1, h, w)
+        pooled_valid = _pool_mask_planes(coverage, mask_hw)
+    if sky is not None:
+        sky = sky.to(device=device, dtype=torch.float32).reshape(-1, h, w)
+        if coverage is not None:
+            sky = sky * coverage
+        pooled_negative = _pool_mask_planes(sky, mask_hw)
+        if tuple(mask_hw) != tuple(image_hw):
+            pooled_negative = (pooled_negative >= 1 - 1e-6).float()
+    return coverage, sky, pooled_valid, pooled_negative
+
+
+def partial_targets(prompts, batch, *, image_hw, mask_hw, device, coverage_maps=None):
     """Instance coverage, trusted sky and observed coverage at mask resolution.
 
     Labelled prompts supervise mask/non-mask throughout observed coverage.
@@ -138,64 +163,61 @@ def partial_targets(prompts, batch, *, image_hw, mask_hw, device):
     cell must be entirely trusted. Area averaging preserves small positives and
     partial observed coverage. Independent parent/child masks remain overlapping.
     """
-    n = len(prompts['centers']); h, w = image_hw
-    rows = prompts.get('instance_masks', [None]*n)
-    if not any(row is not None for row in rows):
-        # No positive instance targets (the normal HSC path). Pool each image
-        # ONCE before indexing prompts instead of materializing N*H*W copies.
-        # Pooling and indexing commute here because positive is identically 0.
-        flat = prompts['batch_indices']
-        coverage = None if batch is None else batch.get('band_valid_mask')
-        sky = None if batch is None else batch.get('band_trusted_background')
-        if coverage is not None:
-            observed = coverage.to(device=device, dtype=torch.float32).reshape(-1,h,w)
-        elif sky is not None:
-            observed = torch.ones_like(sky.to(device=device,dtype=torch.float32).reshape(-1,h,w))
-        else:
-            observed = torch.ones((1,*mask_hw),device=device)
-        negative = (torch.zeros_like(observed) if sky is None else
-                    sky.to(device=device,dtype=torch.float32).reshape(-1,h,w)*observed)
-        if tuple(observed.shape[-2:]) != tuple(mask_hw):
-            observed = F.interpolate(observed[:,None],size=mask_hw,mode='area')[:,0]
-            negative = F.interpolate(negative[:,None],size=mask_hw,mode='area')[:,0]
-            negative = (negative >= 1-1e-6).float()
-        if coverage is None and sky is None:
-            valid = observed.expand(n,-1,-1)
-            negative = negative.expand(n,-1,-1)
-        else:
-            valid = observed[flat]
-            negative = negative[flat]
-        return (torch.zeros_like(valid),negative,valid,
-                torch.ones(n,device=device),torch.zeros(n,device=device,dtype=torch.bool))
-    positive = torch.zeros((n, h, w), device=device)
+    flat = prompts['batch_indices']
+    n = len(flat)
+    h, w = image_hw
+    downsample = tuple(mask_hw) != tuple(image_hw)
+
+    if coverage_maps is None:
+        coverage_maps = prepare_mask_coverage(batch, image_hw=image_hw, mask_hw=mask_hw, device=device)
+    coverage, sky, pooled_valid, pooled_negative = coverage_maps
+    if pooled_valid is not None:
+        valid = pooled_valid[flat]
+    else:
+        valid = torch.ones((1, *mask_hw), device=device).expand(n, -1, -1)
+    if pooled_negative is not None:
+        negative = pooled_negative[flat]
+    else:
+        negative = torch.zeros((1, *mask_hw), device=device).expand(n, -1, -1)
+    positive = torch.zeros((n, *mask_hw), device=device)
     quality = torch.ones(n, device=device)
     labelled = torch.zeros(n, device=device, dtype=torch.bool)
-    for i, row in enumerate(prompts.get('instance_masks', [None]*n)):
+    rows = prompts.get('instance_masks')
+    if rows is None:
+        return positive, negative, valid, quality, labelled
+
+    # Only instances with a visible bounding box need a native canvas.
+    # Ordinary prompts share the per-image background/coverage calculated above.
+    crops = []
+    for i, row in enumerate(rows):
         if row is None:
             continue
-        x, y = int(row['x0']), int(row['y0']); mh, mw = row['mask'].shape
-        xa, ya, xb, yb = max(0, x), max(0, y), min(w, x+mw), min(h, y+mh)
-        if xa >= xb or ya >= yb:
-            continue
-        positive[i, ya:yb, xa:xb] = row['mask'][ya-y:yb-y, xa-x:xb-x].to(device)
-        quality[i] = float(row['weight'])
-        labelled[i] = True
-    flat = prompts['batch_indices']
-    valid = torch.ones_like(positive)
-    negative = torch.zeros_like(positive)
-    if batch is not None:
-        if 'band_valid_mask' in batch:
-            valid = batch['band_valid_mask'].to(device).reshape(-1, h, w)[flat].float()
-        if 'band_trusted_background' in batch:
-            negative = batch['band_trusted_background'].to(device).reshape(-1, h, w)[flat].float()
-    positive *= valid
-    negative *= valid * (positive == 0)
-    labelled &= positive.sum((-1, -2)) > 0
-    if tuple(mask_hw) != tuple(image_hw):
-        def down(x):
-            return F.interpolate(x[:, None], size=mask_hw, mode='area')[:, 0]
-        positive, negative, valid = down(positive), down(negative), down(valid)
-        negative = (negative >= 1-1e-6).float()
+        x, y = int(row['x0']), int(row['y0'])
+        height, width = row['mask'].shape
+        left, top = max(0, x), max(0, y)
+        right, bottom = min(w, x + width), min(h, y + height)
+        if left < right and top < bottom:
+            crop = row['mask'][top-y:bottom-y, left-x:right-x]
+            crops.append((i, top, left, crop, row['weight']))
+
+    # Limit each native FP32 canvas block to 32 MiB at any image size.
+    block_size = max(1, (8 * 1024**2) // (h * w))
+    for start in range(0, len(crops), block_size):
+        block = crops[start:start + block_size]
+        indices = torch.tensor([item[0] for item in block], device=device)
+        image_indices = flat[indices]
+        native = positive.new_zeros((len(block), h, w))
+        for j, (_, top, left, crop, _) in enumerate(block):
+            height, width = crop.shape
+            native[j, top:top+height, left:left+width].copy_(crop, non_blocking=True)
+        if coverage is not None:
+            native *= coverage[image_indices]
+        positive[indices] = _pool_mask_planes(native, mask_hw)
+        labelled[indices] = native.sum((-1, -2)) > 0
+        quality[indices] = positive.new_tensor([item[4] for item in block])
+        if sky is not None:
+            instance_sky = _pool_mask_planes(sky[image_indices] * (native == 0), mask_hw)
+            negative[indices] = (instance_sky >= 1 - 1e-6).float() if downsample else instance_sky
     return positive, negative, valid, quality, labelled
 
 

@@ -8,15 +8,18 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 
 from utils.train_ops_utils import flatten_per_band_outputs as _flatten_per_band_outputs
-from .mask_supervision import (instance_prompts, combine_prompts, partial_targets,
+from .mask_supervision import (instance_prompts, combine_prompts, partial_targets, prepare_mask_coverage,
                                partial_bce_dice, area_ratio_penalty, mask_iou_targets)
 
 from .mask_metrics import GROUP_STAT_KEYS, group_statistics
+from .mask_memory import recompute_mask_blocks
 from .mask_moments import catalog_targets, moment_loss, native_ellipticity, prepare_moment_targets
 
 MaskTimingFn = Callable[[str, float, Dict[str, float]], float]
+_MASK_LOSS_BLOCK_ELEMENTS = 4 * 1024**2
 
 
 def _mark_mask_timing(
@@ -456,6 +459,123 @@ def _sam_mask_loss_for_prompts(
             f"SAM iou predictions and masks disagree: iou={tuple(iou_predictions.shape)} masks={tuple(masks.shape)}"
         )
 
+    # Catalogue matching is one-to-one across the entire image, including
+    # predicted prompts in separate blocks. Resolve identities before slicing.
+    bands = int(outputs['confidence'].shape[1]) if outputs['confidence'].ndim == 5 else 1
+    match_moments = float(getattr(weights, 'mask_moment', 0.0)) > 0
+    match_area = float(getattr(weights, 'mask_min_area')) > 0
+    moment_targets = catalog_targets(
+        prompts, batch if match_moments or match_area else None, bands=bands,
+        match_radius=float(getattr(weights, 'mask_moment_match_radius', 3.0)),
+        require_eligibility=match_moments, match_non_hsc=match_moments,
+    )
+    t_phase = _mark_mask_timing(debug_timing, f'{timing_prefix}.catalog_targets', t_phase)
+    pixel_batch = {key: batch[key].to(device=masks.device, non_blocking=True)
+                   for key in ('band_valid_mask', 'band_trusted_background')
+                   if batch is not None and key in batch}
+    coverage_maps = prepare_mask_coverage(pixel_batch, image_hw=image_hw, mask_hw=(mh, mw), device=masks.device)
+
+    def evaluate(mask_block, iou_block, prompt_block, target_block):
+        return _mask_prompt_terms(
+            mask_block, iou_block, prompt_block, target_block, weights=weights,
+            image_hw=image_hw, ellipse_sigma=ellipse_sigma, pixel_batch=pixel_batch, coverage_maps=coverage_maps,
+            batch=batch, return_selection=return_selection, debug_timing=debug_timing,
+            timing_prefix=timing_prefix,
+        )
+
+    # Bound live pixel intermediates even when mandatory instances exceed the
+    # sampling cap. Only per-prompt scalars reach the global reduction below.
+    # Predicted-IoU selection evaluates pixel losses only on the winner.
+    # Calibration of the other candidates already streams at native resolution.
+    selection = str(getattr(weights, "mask_selection", "pred_iou")).lower()
+    loss_candidates = 1 if selection == "pred_iou" else decoded_k
+    block_size = max(1, _MASK_LOSS_BLOCK_ELEMENTS // (mh * mw * loss_candidates))
+    blocks = []
+    grad_enabled = torch.is_grad_enabled() and (masks.requires_grad or iou_predictions.requires_grad)
+    # Budget 32 FP32 planes per evaluated candidate for the pixel losses.
+    recompute = (grad_enabled and n > block_size
+                 and recompute_mask_blocks(masks, n * mh * mw * loss_candidates * 128, 2 << 30))
+    # SplitBackward assembles the full gradient once for all blocks.
+    for index, (mask_block, iou_block) in enumerate(zip(masks.split(block_size), iou_predictions.split(block_size))):
+        span = slice(index * block_size, (index + 1) * block_size)
+        block_prompts = {key: value[span] for key, value in prompts.items()}
+        block_targets = {key: value[span] for key, value in moment_targets.items()}
+        args = mask_block, iou_block, block_prompts, block_targets
+        if recompute and span.stop < n:
+            terms = checkpoint(evaluate, *args, use_reentrant=False)
+        else:
+            terms = evaluate(*args)
+        blocks.append(terms)
+    selected = (blocks[0] if len(blocks) == 1 else
+                {key: torch.cat([part[key] for part in blocks]) for key in blocks[0]})
+    labelled = selected.pop('labelled')
+    instance_quality = selected.pop('quality')
+    bce_eligible = selected.pop('bce_eligible')
+    moment_active = selected.pop('moment_active')
+    prompt_weights = prompts['weights'].float().clamp_min(0)
+    valid_prompt = prompt_weights > 0
+    supervision_scale = float(getattr(weights, 'mask_supervision_weight', 0.2))
+    moment_quality = torch.where(labelled, instance_quality, torch.ones_like(instance_quality))
+    zero = masks.sum(dtype=torch.float32) * 0.0
+    geom_weights = prompt_weights * valid_prompt.to(dtype=prompt_weights.dtype)
+    geom_denom = geom_weights.sum().clamp_min(1.0)
+    moment_weights=geom_weights*moment_active*moment_quality
+    moment_denom=(geom_weights*moment_active).sum().clamp_min(1.0)
+    # Retain q=0.25 as absolute reliability; dividing by sum(q) would cancel it.
+    dice_weights = prompt_weights * labelled * instance_quality * supervision_scale
+    bce_weights = prompt_weights * bce_eligible * instance_quality * supervision_scale
+    dice_denom = (prompt_weights * labelled).sum().clamp_min(1.0)
+    bce_denom = (prompt_weights * bce_eligible).sum().clamp_min(1.0)
+    iou_weights = prompt_weights * labelled * instance_quality
+    component_weights = {
+        'dice': (dice_weights, dice_denom, float(weights.mask_dice)),
+        'bce': (bce_weights, bce_denom, float(weights.mask_bce)),
+        'centroid': (geom_weights, geom_denom, float(weights.mask_centroid)),
+        'moment': (moment_weights, moment_denom, float(getattr(weights, 'mask_moment', 0.0))),
+        'outside': (geom_weights, geom_denom, float(weights.mask_outside)),
+        'area': (geom_weights, geom_denom, float(weights.mask_min_area)),
+        'max_area': (geom_weights, geom_denom, float(getattr(weights, 'mask_max_area', 0.1))),
+        'pred_iou': (iou_weights, dice_denom, float(getattr(weights, 'mask_pred_iou', 0.1))),
+        'stability': (geom_weights, geom_denom, float(getattr(weights, 'mask_stability', 0.1))),
+    }
+    out = {key: (selected[key] * reliability).sum() / denom if weight > 0 else zero
+           for key, (reliability, denom, weight) in component_weights.items()}
+    total = sum(out[key] * weight if weight > 0 else zero
+                for key, (_, _, weight) in component_weights.items())
+    out["total"] = total
+    out["prompts"] = valid_prompt.sum().to(dtype=prompt_weights.dtype)
+    kinds = prompts.get('source_kind', torch.zeros(n, device=masks.device, dtype=torch.long))
+    out['gt_prompts'] = ((kinds != 1) & valid_prompt).sum().to(prompt_weights.dtype)
+    out['pred_prompts'] = ((kinds == 1) & valid_prompt).sum().to(prompt_weights.dtype)
+    out['supervised_prompts'] = (labelled & valid_prompt).sum().to(prompt_weights.dtype)
+    with torch.no_grad():
+        per_prompt = prompt_weights.new_zeros(n)
+        for key, (q, denom, weight) in component_weights.items():
+            if weight > 0:
+                per_prompt += weight * selected[key].detach() * q.detach() / denom.detach()
+        out['gt_total'] = per_prompt[kinds != 1].sum()
+        out['pred_total'] = per_prompt[kinds == 1].sum()
+    out['group_stats'] = group_statistics(selected, kinds, prompt_weights, labelled,
+                                          bce_eligible, instance_quality, supervision_scale,
+                                          moment_active=moment_active)
+    if return_selection:
+        out['selected_indices'] = selected['selected_indices']
+        if 'candidate_true_ious' in selected:
+            out['candidate_true_ious'] = selected['candidate_true_ious']
+            out['candidate_pred_ious'] = selected['candidate_pred_ious']
+            out['iou_labelled'] = labelled & valid_prompt
+    if debug_timing is not None:
+        _mark_mask_timing(debug_timing, f"{timing_prefix}.reduce", t_phase, valid_prompts=float(out["prompts"]))
+    return out
+
+
+def _mask_prompt_terms(
+    masks, iou_predictions, prompts, moment_targets, *, weights, image_hw,
+    ellipse_sigma, pixel_batch, coverage_maps, batch, return_selection, debug_timing, timing_prefix,
+):
+    """Compute unreduced loss terms for one block of masks, in prompt order."""
+    n, decoded_k, mh, mw = masks.shape
+    t_phase = time.perf_counter()
     selection = str(getattr(weights, "mask_selection", "pred_iou")).lower()
     if selection == "pred_iou":
         # The winner is independent of mask losses. Work on only that mask,
@@ -497,17 +617,9 @@ def _sam_mask_loss_for_prompts(
     )
     prompt_weights = prompts["weights"].to(dtype=logits.dtype).clamp_min(0.0)
     valid_prompt = prompt_weights > 0
-    # Preserve the original zero anchor to every output candidate (and still
-    # surface non-finite masks), without materializing an FP32 copy of all.
-    zero = masks.sum(dtype=torch.float32) * 0.0
     positive, negative, valid, instance_quality, labelled = partial_targets(
-        prompts, batch, image_hw=image_hw, mask_hw=(mh, mw), device=logits.device)
+        prompts, pixel_batch, image_hw=image_hw, mask_hw=(mh, mw), device=logits.device, coverage_maps=coverage_maps)
     t_phase = _mark_mask_timing(debug_timing,f'{timing_prefix}.partial_targets',t_phase)
-    bands=int(outputs['confidence'].shape[1]) if outputs['confidence'].ndim==5 else 1
-    moment_targets=catalog_targets(prompts,batch if weight_moment or weight_min_area else None,bands=bands,
-        match_radius=float(getattr(weights,'mask_moment_match_radius',3.)),require_eligibility=weight_moment,
-        match_non_hsc=weight_moment)
-    t_phase = _mark_mask_timing(debug_timing,f'{timing_prefix}.catalog_targets',t_phase)
     # Probability outside the observed image/valid coverage has no area or moment.
     if prob is not None:
         prob = prob * valid[:, None]
@@ -624,10 +736,10 @@ def _sam_mask_loss_for_prompts(
             labelled=labelled,prompts=prompts,batch=batch)
         t_phase = _mark_mask_timing(debug_timing,f'{timing_prefix}.moment_targets',t_phase)
         # Coverage is per IMAGE; gather only each bounded native-moment chunk.
-        native_valid=(batch['band_valid_mask'].to(device=logits.device).reshape(-1,*image_hw)
-                      if batch is not None and 'band_valid_mask' in batch else
+        native_valid=(pixel_batch['band_valid_mask'].reshape(-1,*image_hw)
+                      if 'band_valid_mask' in pixel_batch else
                       torch.ones((1,*image_hw),device=logits.device,dtype=torch.bool))
-        coverage_indices=(prompts['batch_indices'] if batch is not None and 'band_valid_mask' in batch else
+        coverage_indices=(prompts['batch_indices'] if 'band_valid_mask' in pixel_batch else
                           torch.zeros(n,device=logits.device,dtype=torch.long))
         candidates=torch.where(prepared_moments[1] & valid_prompt if early_best is not None
                                else prepared_moments[1])[0]
@@ -660,7 +772,7 @@ def _sam_mask_loss_for_prompts(
     target_ious = None
     if weight_pred_iou:
         target_ious = mask_iou_targets(masks, prompts, labelled & valid_prompt,
-            image_hw=image_hw, batch=batch)
+            image_hw=image_hw, batch=pixel_batch)
         # Calibrate all candidates, including those not selected for mask loss.
         # Unlabelled prompts never train the quality head toward an arbitrary
         # threshold. Keep them in the graph with zero gradient for DDP.
@@ -715,74 +827,14 @@ def _sam_mask_loss_for_prompts(
         "stability": chosen(stability_loss),
     }
 
-    geom_weights = prompt_weights * valid_prompt.to(dtype=prompt_weights.dtype)
-    geom_denom = geom_weights.sum().clamp_min(1.0)
-    moment_weights=geom_weights*moment_active*moment_quality
-    moment_denom=(geom_weights*moment_active).sum().clamp_min(1.0)
-    # Retain q=0.25 as absolute reliability; dividing by sum(q) would cancel it.
-    dice_weights = prompt_weights * labelled * instance_quality * supervision_scale
-    bce_weights = prompt_weights * bce_eligible * instance_quality * supervision_scale
-    dice_denom = (prompt_weights * labelled).sum().clamp_min(1.0)
-    bce_denom = (prompt_weights * bce_eligible).sum().clamp_min(1.0)
-    iou_weights = prompt_weights * labelled * instance_quality
-    out = {
-        "dice": (selected["dice"] * dice_weights).sum() / dice_denom if weight_dice else zero,
-        "bce": (selected["bce"] * bce_weights).sum() / bce_denom if weight_bce else zero,
-        "centroid": (selected["centroid"] * geom_weights).sum() / geom_denom if weight_centroid else zero,
-        "moment": (selected['moment']*moment_weights).sum()/moment_denom if weight_moment else zero,
-        "outside": (selected["outside"] * geom_weights).sum() / geom_denom if weight_outside else zero,
-        "area": (selected["area"] * geom_weights).sum() / geom_denom if weight_min_area else zero,
-        "max_area": (selected["max_area"] * geom_weights).sum() / geom_denom if weight_max_area else zero,
-        "pred_iou": (selected["pred_iou"] * iou_weights).sum() / dice_denom if weight_pred_iou else zero,
-        "stability": (selected["stability"] * geom_weights).sum() / geom_denom if weight_stability else zero,
-    }
-    total = (
-        (float(getattr(weights, "mask_dice")) * out["dice"] if weight_dice else zero)
-        + (float(getattr(weights, "mask_bce")) * out["bce"] if weight_bce else zero)
-        + (float(getattr(weights, "mask_centroid")) * out["centroid"] if weight_centroid else zero)
-        + (float(getattr(weights, 'mask_moment', 0.)) * out['moment'] if weight_moment else zero)
-        + (float(getattr(weights, "mask_outside")) * out["outside"] if weight_outside else zero)
-        + (float(getattr(weights, "mask_min_area")) * out["area"] if weight_min_area else zero)
-        + (float(getattr(weights, "mask_max_area", 0.1)) * out["max_area"] if weight_max_area else zero)
-        + (float(getattr(weights, "mask_pred_iou", 0.1)) * out["pred_iou"] if weight_pred_iou else zero)
-        + (float(getattr(weights, "mask_stability", 0.1)) * out["stability"] if weight_stability else zero)
-    )
-    out["total"] = total
-    out["prompts"] = valid_prompt.sum().to(dtype=logits.dtype)
-    kinds = prompts.get('source_kind', torch.zeros(n, device=logits.device, dtype=torch.long))
-    out['gt_prompts'] = ((kinds != 1) & valid_prompt).sum().to(logits.dtype)
-    out['pred_prompts'] = ((kinds == 1) & valid_prompt).sum().to(logits.dtype)
-    out['supervised_prompts'] = (labelled & valid_prompt).sum().to(logits.dtype)
-    with torch.no_grad():
-        per_prompt = logits.new_zeros(n)
-        for key, attr, default_w in (
-            ('dice', 'mask_dice', 0.0), ('bce', 'mask_bce', 0.0), ('centroid', 'mask_centroid', 0.0),
-            ('moment', 'mask_moment', 0.0), ('outside', 'mask_outside', 0.0), ('area', 'mask_min_area', 0.0),
-            ('max_area', 'mask_max_area', 0.1), ('pred_iou', 'mask_pred_iou', 0.1), ('stability', 'mask_stability', 0.1),
-        ):
-            w = float(getattr(weights, attr, default_w))
-            if w <= 0.0:
-                continue
-            q, denom = ((dice_weights, dice_denom) if key == 'dice' else
-                        (bce_weights, bce_denom) if key == 'bce' else
-                        (iou_weights, dice_denom) if key == 'pred_iou' else
-                        (moment_weights, moment_denom) if key == 'moment' else
-                        (geom_weights, geom_denom))
-            per_prompt = per_prompt + w * selected[key].detach() * q.detach() / denom.detach()
-        out['gt_total'] = per_prompt[kinds != 1].sum()
-        out['pred_total'] = per_prompt[kinds == 1].sum()
-    out['group_stats'] = group_statistics(selected, kinds, prompt_weights, labelled,
-                                          bce_eligible, instance_quality, supervision_scale,
-                                          moment_active=moment_active)
+    selected.update(labelled=labelled, quality=instance_quality, bce_eligible=bce_eligible,
+                    moment_active=moment_active)
     if return_selection:
-        out['selected_indices'] = best.detach()
+        selected['selected_indices'] = best.detach()
         if target_ious is not None:
-            out['candidate_true_ious'] = target_ious
-            out['candidate_pred_ious'] = iou_predictions.detach()
-            out['iou_labelled'] = labelled & valid_prompt
-    if debug_timing is not None:
-        _mark_mask_timing(debug_timing, f"{timing_prefix}.reduce", t_phase, valid_prompts=float(out["prompts"]))
-    return out
+            selected['candidate_true_ious'] = target_ious
+            selected['candidate_pred_ious'] = iou_predictions.detach()
+    return selected
 
 
 def sam_prompt_mask_losses(

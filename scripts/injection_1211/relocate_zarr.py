@@ -6,7 +6,15 @@ from pathlib import Path
 
 
 def read(path):
-    return json.loads(path.read_text())
+    try:
+        content = path.read_bytes()
+    except FileNotFoundError:
+        # On Rubin's NFS mount, a newly published file can give ENOENT
+        # until readdir refreshes the containing directory.
+        if path.name not in os.listdir(path.parent):
+            raise
+        content = path.read_bytes()
+    return json.loads(content)
 
 
 def relocate(data, manifests, mappings, apply):

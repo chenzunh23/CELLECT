@@ -34,6 +34,43 @@ class Multi(torch.nn.Module):
 
 
 class OptimizedMomentTests(unittest.TestCase):
+    def test_prompt_blocks_preserve_global_matching_reduction_and_gradients(self):
+        from tests.test_instance_mask_training import prompts
+        n = 7
+        torch.manual_seed(1211)
+        p = prompts(n)
+        p['source_kind'] = torch.tensor([2, 0, 1, 1, 2, 0, 1])
+        p['centers'] = torch.tensor([[3., 3.], [4., 9.], [8., 7.], [8., 8.],
+                                     [12., 10.], [4., 11.], [13., 12.]])
+        p['weights'] = torch.tensor([.25, 0., .2, 1., 1., .7, .2])
+        p['instance_masks'] = [None] * n
+        for i in (0, 4):
+            p['instance_masks'][i] = dict(x0=-1+i, y0=2, mask=torch.ones(4, 5), weight=.25+i/8)
+        # The two predicted centers on either side of a block boundary compete for ID 2.
+        ids = torch.tensor([0, 1, 2, 4])
+        b = dict(band_names=[['HSC-I']], band_shape_source_ids=[[ids]],
+                 band_shape_source_centers=[[p['centers'][ids]]],
+                 band_shape_source_values=[[p['target_shapes'][ids]]],
+                 band_shape_source_classes=[[torch.ones_like(ids)]],
+                 band_valid_mask=torch.rand(1, 1, 16, 16) > .01,
+                 band_trusted_background=torch.rand(1, 1, 16, 16) > .15)
+        z = torch.randn(n, 3, 8, 8)
+        iou = torch.rand(n, 3)
+        for mode in ('pred_iou', 'loss'):
+            w = weights(mask_selection=mode, mask_moment=.3, mask_min_area=.5,
+                        mask_outside=.4, mask_centroid=.2, mask_pred_iou=.2, mask_stability=.1)
+            results = []
+            for rows in (n, 3):
+                model = Multi(z, iou.clone().requires_grad_())
+                candidates = 1 if mode == 'pred_iou' else 3
+                with patch('sam_backbone.losses._MASK_LOSS_BLOCK_ELEMENTS', rows * candidates * 8**2):
+                    out = _sam_mask_loss_for_prompts(
+                        model, dict(confidence=z.new_zeros(1), image_embeddings=z.new_zeros(1)),
+                        p, weights=w, image_hw=(16, 16), ellipse_sigma=1., batch=b, return_selection=True)
+                    out['total'].backward()
+                results.append((out, model.logits.grad, model.iou.grad))
+            torch.testing.assert_close(results[0], results[1], rtol=2e-5, atol=1e-6)
+
     def test_unlabelled_pool_before_gather_matches_reference(self):
         torch.manual_seed(3)
         for image_hw,mask_hw in [((16,24),(4,6)),((16,24),(16,24)),((8,12),(16,24))]:

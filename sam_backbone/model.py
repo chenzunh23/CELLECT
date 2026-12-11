@@ -5,11 +5,13 @@ from typing import Dict, Mapping, Optional, Sequence, Tuple
 
 import torch
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 import torch.nn.functional as F
 
 from .build import SamPerBandImageEncoder, _load_state_dict, build_per_band_sam_encoder
 from .decoder import SamCellectDecoder
 from .mask_decoder import MaskDecoder
+from .mask_memory import recompute_mask_blocks
 from .prompt_encoder import PromptEncoder
 from .transformer import TwoWayTransformer
 
@@ -160,16 +162,13 @@ class SamCellect2D(nn.Module):
             device=flat_embeddings.device,
             dtype=flat_embeddings.dtype,
         )
-        total = int(prompt_batch_indices.numel())
-        for start in range(0, total, int(chunk_size)):
-            stop = min(start + int(chunk_size), total)
-            pos = slice(start, stop)
-            batch_chunk = prompt_batch_indices[pos]
-            coords = point_coords[pos].unsqueeze(1)
+
+        def decode(batch_chunk, coords, chunk_boxes):
+            coords = coords.unsqueeze(1)
             labels = torch.ones((coords.shape[0], 1), device=coords.device, dtype=torch.int64)
             sparse_embeddings, dense_embeddings = self.prompt_encoder(
                 points=(coords, labels),
-                boxes=None if boxes is None else boxes[pos],
+                boxes=chunk_boxes,
                 masks=None,
                 image_embedding_size=embedding_size,
                 input_image_size=padded_image_size,
@@ -191,6 +190,24 @@ class SamCellect2D(nn.Module):
                     align_corners=False,
                 )
                 low_res_masks = low_res_masks[..., : output_size[0], : output_size[1]]
+            return low_res_masks, iou_predictions
+
+        total = int(prompt_batch_indices.numel())
+        # Dense fields otherwise keep every decoder block's activations alive
+        # until the detection and mask branches reach their shared backward.
+        # Budget 64 bytes of decoder activations per prompt/embedding element.
+        # Small workloads on a roomy GPU can do a single forward pass.
+        recompute = (self.training and torch.is_grad_enabled() and total > chunk_size
+                     and recompute_mask_blocks(flat_embeddings, total * flat_embeddings[0].numel() * 64, 12 << 30))
+        for start in range(0, total, int(chunk_size)):
+            pos = slice(start, start + int(chunk_size))
+            args = (prompt_batch_indices[pos], point_coords[pos], None if boxes is None else boxes[pos])
+            # Keep the final block for backward; its activations fit the normal
+            # single-block path and need no second forward pass.
+            if recompute and start + chunk_size < total:
+                low_res_masks, iou_predictions = checkpoint(decode, *args, use_reentrant=False)
+            else:
+                low_res_masks, iou_predictions = decode(*args)
             mask_chunks.append(low_res_masks)
             iou_chunks.append(iou_predictions)
         return torch.cat(mask_chunks, dim=0), torch.cat(iou_chunks, dim=0)

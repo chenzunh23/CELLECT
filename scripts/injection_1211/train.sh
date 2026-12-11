@@ -6,6 +6,8 @@ data=${DATA_ROOT:?Set DATA_ROOT to the output directory of build_variants.py}
 export PYTHON=${PYTHON:-$HOME/miniconda3/envs/cellect/bin/python}
 export ROOT="$data/zarr" TRAIN_FILE="$data/splits/${family}_train.txt" VAL_FILE="$data/splits/${family}_val.txt"
 export MODE=${MODE:-train}
+export FIXED_VAL_THRESHOLDS=${FIXED_VAL_THRESHOLDS:-"1.5 2 2.5"}
+export FIXED_VAL_MAX_MASKS=${FIXED_VAL_MAX_MASKS:-16}
 unset HSC_ROOT SPACE_ROOT WANDB_RUN_ID WANDB_RESUME
 if [[ "$MODE" == train ]]; then unset CHECKPOINT; fi
 case "$family" in
@@ -37,7 +39,7 @@ export SAM_COMPILE=1 CELLECT_FUSED_NATIVE_MOMENT=1
 export MASK_GT_EPOCHS=${MASK_GT_EPOCHS:-$EPOCHS} MASK_PRED_EPOCH=${MASK_PRED_EPOCH:-$EPOCHS} MASK_WARMUP_EPOCHS=${MASK_WARMUP_EPOCHS:-2} MASK_BCE_WEIGHT=1 MASK_DICE_WEIGHT=2
 export SAVE_OPTIMIZER_STATE=1 ADAM_STATE_LOG=1 CKPT_INTERVAL=${CKPT_INTERVAL:-1} DETECT_EVERY=${DETECT_EVERY:-1}
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-val_root=${VAL_INJECTION_ROOT:-$HOME/analysis/2026-12/2026-12-10/reproducible_injection/selected_views}
+val_root=${VAL_INJECTION_ROOT:-$(dirname -- "$data")/validation}
 val_manifest=${VAL_INJECTION_MANIFEST:-$val_root/${family}_val_variants.json}
 default_records="$val_root/${family}_val_injected.txt"
 if [[ -f "$val_root/${family}_val_versions.tsv" ]]; then
@@ -54,4 +56,13 @@ elif [[ ${VAL_INJECTION_VERSION:-} != base ]]; then
 fi
 if [[ -n ${VAL_INJECTION_VERSION:-} ]]; then val_args+=(--val-injection-version "$VAL_INJECTION_VERSION"); fi
 if [[ ${VAL_SELECTED_ONLY:-0} == 1 ]]; then val_args+=(--val-selected-only); fi
+profile="${XDG_CONFIG_HOME:-$HOME/.config}/cellect/wandb-runs/$run"
+if [[ $MODE == train && -f $profile ]]; then
+  read -r WANDB_BASE_URL WANDB_ENTITY WANDB_RUN_ID < "$profile"
+  [[ $WANDB_BASE_URL == https://* && -n $WANDB_ENTITY && $WANDB_RUN_ID =~ ^[a-zA-Z0-9_-]+$ ]] || exit 2
+  export WANDB_BASE_URL WANDB_ENTITY WANDB_RUN_ID WANDB_MODE=online WANDB_RESUME=allow
+  for arg in "$@"; do
+    if [[ $arg == --resume || $arg == --resume=* ]]; then export WANDB_RESUME=must; fi
+  done
+fi
 exec bash "${CELLECT_ROOT:-$(cd "$here/../.." && pwd)}/scripts/train_mixed_zarr.sh" "${train_args[@]}" "${val_args[@]}" "$@"
